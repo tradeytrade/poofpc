@@ -4,10 +4,11 @@ use crate::fsops::{self, Delete, Entry, FsError, SortBy};
 use crate::lang::Lang;
 use crate::shell::{self, Machine};
 use crate::tasks::{Task, Tasks};
+use crate::text_field;
 use crate::theme::{self, Glyph, Icon};
 use crate::vpath::VPath;
 use crate::{clock, vpath};
-use eframe::egui::{self, Align2, FontId, Key, Modifiers, Rect, Sense, TextEdit, Ui, pos2, vec2};
+use eframe::egui::{self, Align2, FontId, Key, Modifiers, Rect, Sense, Ui, pos2, vec2};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -19,7 +20,7 @@ const MAX_CACHED: usize = 32;
 /// Files waiting to be pasted. Shared by all explorer windows.
 pub struct Clipboard {
     items: Vec<VPath>,
-    cut: bool,
+    pub cut: bool,
 }
 
 /// What an explorer window needs from the app.
@@ -59,15 +60,23 @@ pub struct Explorer {
     order: Order,
     cache: HashMap<VPath, Listing>,
     loading: Option<Task<Loaded>>,
-    working: Option<Task<Result<(), FsError>>>,
+    /// May report a folder it created, which then asks for its name.
+    working: Option<Task<Result<Option<VPath>, FsError>>>,
     error: Option<String>,
     selected: HashSet<String>,
     /// Where a Shift+click range starts.
     anchor: usize,
-    renaming: Option<(String, String)>,
+    renaming: Option<Renaming>,
     confirming: Option<Vec<String>>,
     /// Scroll so that this row is visible.
     reveal: Option<usize>,
+}
+
+struct Renaming {
+    old: String,
+    new: String,
+    /// A folder that was just created. Its whole name starts out selected.
+    created: bool,
 }
 
 #[derive(Default)]
@@ -115,6 +124,17 @@ impl Explorer {
         &self.folder
     }
 
+    #[cfg(test)]
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    /// The name being typed, or nothing.
+    #[cfg(test)]
+    pub fn new_name(&self) -> &str {
+        self.renaming.as_ref().map_or("", |r| &r.new)
+    }
+
     #[cfg(feature = "dev")]
     pub fn listed(&self) -> usize {
         self.cache.get(&self.folder).map_or(0, |l| l.entries.len())
@@ -139,8 +159,10 @@ impl Explorer {
         let mut outcome = Outcome::default();
         if let Some(task) = &self.working {
             let (results, done) = task.poll();
-            if let Some(Err(e)) = results.into_iter().next() {
-                self.error = Some(lang.fs_error(&e));
+            match results.into_iter().next() {
+                Some(Ok(Some(created))) => self.name_new_folder(&created),
+                Some(Err(e)) => self.error = Some(lang.fs_error(&e)),
+                _ => {}
             }
             if done {
                 self.working = None;
@@ -150,12 +172,26 @@ impl Explorer {
         outcome
     }
 
+    fn name_new_folder(&mut self, created: &VPath) {
+        let here = created.parent().is_some_and(|p| p.same_as(&self.folder));
+        if let Some(name) = created.name().filter(|_| here) {
+            self.renaming = Some(Renaming {
+                old: name.to_owned(),
+                new: name.to_owned(),
+                created: true,
+            });
+        }
+    }
+
     fn take_listing(&mut self, loaded: Loaded, lang: Lang) {
         match loaded.result {
             Ok(entries) => {
                 if loaded.folder == self.folder {
                     let names: HashSet<&str> = entries.iter().map(|e| e.name.as_str()).collect();
                     self.selected.retain(|n| names.contains(n.as_str()));
+                }
+                if let Some(r) = self.renaming.as_ref().filter(|r| r.created) {
+                    self.reveal = entries.iter().position(|e| e.name == r.old);
                 }
                 if self.cache.len() >= MAX_CACHED {
                     self.cache.retain(|folder, _| *folder == self.folder);
@@ -237,7 +273,7 @@ impl Explorer {
     fn work(
         &mut self,
         cx: &Context,
-        work: impl FnOnce(&Path, &AtomicBool) -> Result<(), FsError> + Send + 'static,
+        work: impl FnOnce(&Path, &AtomicBool) -> Result<Option<VPath>, FsError> + Send + 'static,
     ) {
         if self.working.is_some() {
             return;
@@ -255,11 +291,14 @@ impl Explorer {
         self.load_if_needed(cx);
         let lang = cx.lang;
         let mut action = None;
+        // Checked before and after: the Enter that ends typing in the address bar also ends its focus.
+        let was_typing = ui.ctx().egui_wants_keyboard_input();
         self.show_toolbar(ui, lang, &mut action);
         let entries = self.cache.get(&self.folder).map(|l| l.entries.clone());
         self.show_status(ui, lang, entries.as_deref());
         let entries = entries.unwrap_or_default();
-        if active && !ui.ctx().egui_wants_keyboard_input() && self.confirming.is_none() {
+        let typing = was_typing || ui.ctx().egui_wants_keyboard_input();
+        if active && !typing && self.confirming.is_none() {
             self.handle_keys(ui, &entries, &mut action);
         }
         self.show_header(ui, lang);
@@ -285,7 +324,9 @@ impl Explorer {
                 let folder = self.folder.clone();
                 let name = cx.lang.t("New folder", "Nueva carpeta").to_owned();
                 self.work(cx, move |root, _| {
-                    fsops::create_folder(root, &fsops::free_name(root, &folder, &name)?)
+                    let created = fsops::free_name(root, &folder, &name)?;
+                    fsops::create_folder(root, &created)?;
+                    Ok(Some(created))
                 });
             }
             Action::Copy { cut } => {
@@ -323,7 +364,7 @@ impl Explorer {
                                 fsops::copy(root, item, &target, cancel)?;
                             }
                         }
-                        Ok(())
+                        Ok(None)
                     });
                 }
             }
@@ -336,7 +377,11 @@ impl Explorer {
                 if let Some(name) = self.selected.iter().next()
                     && self.selected.len() == 1
                 {
-                    self.renaming = Some((name.clone(), name.clone()));
+                    self.renaming = Some(Renaming {
+                        old: name.clone(),
+                        new: name.clone(),
+                        created: false,
+                    });
                 }
             }
         }
@@ -376,10 +421,10 @@ impl Explorer {
                 if ui.add_enabled(self.working.is_none(), new_folder).clicked() {
                     *action = Some(Action::NewFolder);
                 }
-                let edit = TextEdit::singleline(&mut self.address)
-                    .desired_width(f32::INFINITY)
-                    .margin(vec2(8.0, 5.0));
-                let response = ui.add(edit);
+                let id = ui.scope_id().with("address");
+                let response = text_field::show(ui, lang, id, &mut self.address, |ui, edit| {
+                    ui.add(edit.desired_width(f32::INFINITY).margin(vec2(8.0, 5.0)))
+                });
                 if response.lost_focus() {
                     if ui.input(|i| i.key_pressed(Key::Enter)) {
                         match self.folder.join(self.address.trim()) {
@@ -624,11 +669,7 @@ impl Explorer {
             icon,
         );
 
-        if self
-            .renaming
-            .as_ref()
-            .is_some_and(|(old, _)| *old == entry.name)
-        {
+        if self.renaming.as_ref().is_some_and(|r| r.old == entry.name) {
             let area = Rect::from_min_max(
                 pos2(columns.name - 6.0, rect.top() + 2.0),
                 pos2(columns.size - 84.0, rect.bottom() - 2.0),
@@ -738,14 +779,17 @@ impl Explorer {
     }
 
     fn show_rename(&mut self, ui: &mut Ui, cx: &Context, area: Rect) {
-        let Some((old, new)) = &mut self.renaming else {
+        let Some(Renaming { old, new, created }) = &mut self.renaming else {
             return;
         };
         let id = ui.scope_id().with("rename");
-        let first_time = TextEdit::load_state(ui.ctx(), id).is_none();
-        let response = ui.put(area, TextEdit::singleline(new).id(id));
+        let first_time = egui::TextEdit::load_state(ui.ctx(), id).is_none();
+        let response = text_field::show(ui, cx.lang, id, new, |ui, edit| ui.put(area, edit));
         if first_time {
             response.request_focus();
+            if *created {
+                text_field::select_all(ui.ctx(), id, new);
+            }
         }
         if response.lost_focus() {
             ui.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
@@ -761,7 +805,9 @@ impl Explorer {
             match paths {
                 Ok((from, to)) => {
                     self.selected = HashSet::from([new]);
-                    self.work(cx, move |root, _| fsops::rename(root, &from, &to));
+                    self.work(cx, move |root, _| {
+                        fsops::rename(root, &from, &to).map(|()| None)
+                    });
                 }
                 Err(e) => self.error = Some(cx.lang.path_error(&e)),
             }
@@ -820,7 +866,7 @@ impl Explorer {
                         Err(e) => return Err(e),
                     }
                 }
-                Ok(())
+                Ok(None)
             });
         }
     }

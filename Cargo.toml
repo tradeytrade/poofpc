@@ -8,7 +8,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "system_fonts"] }
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "system_fonts"] }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 uuid = { version = "1.30", features = ["v4"] }
 windows-sys = { version = "0.101", features = [

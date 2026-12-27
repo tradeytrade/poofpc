@@ -14,6 +14,7 @@ mod session;
 mod shell;
 mod tasks;
 mod terminal;
+mod text_field;
 mod text_view;
 mod theme;
 mod vpath;

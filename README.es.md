@@ -32,7 +32,7 @@ u 11 de 64 bits · sin instalación · sin permisos de administrador · sin tele
 ## Qué ofrece
 
 - **De usar y tirar.** Cada ventana es un `C:\` nuevo que desaparece al cerrarla.
-- **Un terminal** con historial, autocompletado con Tab, Ctrl+C y texto seleccionable.
+- **Un terminal** con historial, autocompletado con Tab, copiar y pegar, y Ctrl+C para cancelar.
 - **Un explorador de archivos** con ordenación, copiar, cortar, pegar, cambiar nombre, eliminar y un visor de texto. Va
   sincronizado con el terminal.
 - **Clonación rápida con Git** de repositorios públicos, con progreso en directo y botón para cancelar.
@@ -130,16 +130,16 @@ mostrar.
 
 | Qué | Resultado |
 |---|---|
-| Ventana visible tras abrir | 170–186 ms (363 ms la primera vez) |
-| CPU en reposo, durante 20 segundos | 0,08 % de un núcleo |
-| Memoria en reposo | 67 MB (58 MB privados) |
+| Ventana visible tras abrir | 171–172 ms (235 ms la primera vez) |
+| CPU en reposo, durante 20 segundos | menos del 0,1 % de un núcleo |
+| Memoria en reposo | 66 MB (59 MB privados) |
 | Listar y ordenar 50.000 archivos | 0,3 s, en segundo plano |
 | Desplazarse por 50.000 archivos | 60 fps; el 99 % de los fotogramas en 17,0 ms, el peor en 19,4 ms |
 | Durante los primeros 12 s de clonar `rust-lang/rust` | 60 fps; el 99 % de los fotogramas en 17,0 ms, el peor en 17,3 ms |
-| Ventana cerrada tras pulsar cerrar | 14–16 ms |
-| Sesión borrada y aplicación terminada, sesión vacía | 91–110 ms |
+| Ventana cerrada tras pulsar cerrar | 14–18 ms |
+| Sesión borrada y aplicación terminada, sesión vacía | 90–92 ms |
 | Cerrar durante una clonación, con 50.000 archivos en la sesión | ventana cerrada en 52 ms, Git detenido en 71 ms, todo borrado en 5,3 s |
-| Tamaño del `.exe` | 7,5 MB |
+| Tamaño del `.exe` | 7,7 MB |
 
 Clonar `rust-lang/rust` entero tardó 32 segundos, y borrarlo, 20 segundos. Tras cerrar una sesión tan grande, PoofPC
 sigue borrando en segundo plano y sin ventana hasta terminar.

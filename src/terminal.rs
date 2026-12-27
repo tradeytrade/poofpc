@@ -4,11 +4,11 @@ use crate::git::Progress;
 use crate::lang::Lang;
 use crate::shell::{self, Event, Machine, Shell, Style};
 use crate::tasks::{Task, Tasks};
+use crate::text_field;
 use crate::text_view::TextView;
 use crate::theme;
 use crate::vpath::VPath;
-use eframe::egui::text::{CCursor, CCursorRange};
-use eframe::egui::{self, EventFilter, FontId, Id, Key, Modifiers, RichText, TextEdit, Ui};
+use eframe::egui::{self, EventFilter, FontId, Id, Key, Modifiers, RichText, Ui};
 
 const SCROLLBACK: usize = 10_000;
 
@@ -24,7 +24,8 @@ pub struct Terminal {
     completing: Option<Task<Vec<String>>>,
     /// The offered completions and which one is in the input.
     offers: Option<(Vec<String>, usize)>,
-    pub wants_focus: bool,
+    /// The input was replaced, so the cursor belongs at its end.
+    replaced: bool,
 }
 
 /// What the app has to do after a terminal has made progress.
@@ -54,7 +55,7 @@ impl Terminal {
             progress: None,
             completing: None,
             offers: None,
-            wants_focus: true,
+            replaced: false,
         }
     }
 
@@ -66,6 +67,11 @@ impl Terminal {
         if let Some(task) = &self.task {
             task.job.cancel();
         }
+    }
+
+    #[cfg(test)]
+    pub fn input(&self) -> &str {
+        &self.input
     }
 
     #[cfg(feature = "dev")]
@@ -121,7 +127,6 @@ impl Terminal {
             if done {
                 self.task = None;
                 self.progress = None;
-                self.wants_focus = true;
                 self.view.scroll_to_end = true;
                 outcome.files_changed = true;
             }
@@ -136,7 +141,7 @@ impl Terminal {
             {
                 self.input.clone_from(first);
                 self.offers = Some((offers, 0));
-                self.wants_focus = true;
+                self.replaced = true;
             }
         }
         outcome
@@ -160,11 +165,33 @@ impl Terminal {
         }
         let mut submitted = false;
         let mut view = std::mem::replace(&mut self.view, TextView::new(0));
-        view.show(ui, lang, |ui| {
-            if !self.is_busy() {
-                submitted = self.show_input(ui, input_id, machine, tasks);
+        let busy = self.is_busy();
+        let had_selection = view.has_selection();
+        let mut paste = false;
+        let menu = |ui: &mut Ui| {
+            let button = egui::Button::new(lang.t("Paste", "Pegar"));
+            if ui.add_enabled(!busy, button).clicked() {
+                paste = true;
+                ui.close();
+            }
+        };
+        view.show(ui, lang, menu, |ui| {
+            if !busy {
+                submitted = self.show_input(ui, input_id, active, machine, lang, tasks);
             }
         });
+        if paste {
+            ui.memory_mut(|m| m.request_focus(input_id));
+            text_field::request_paste(ui.ctx());
+        }
+        // Only the latest selection counts: the one in the output or the one in the input.
+        if view.has_selection() && self.has_selected_input(ui, input_id) {
+            if had_selection {
+                view.clear_selection();
+            } else {
+                text_field::move_to_end(ui.ctx(), input_id, &self.input);
+            }
+        }
         self.view = view;
         if submitted {
             let line = std::mem::take(&mut self.input);
@@ -205,21 +232,30 @@ impl Terminal {
         if !ui.input(|i| i.events.contains(&egui::Event::Copy)) {
             return;
         }
-        let selected_in_input = TextEdit::load_state(ui.ctx(), input_id)
-            .and_then(|s| s.cursor.char_range())
-            .is_some_and(|r| !r.is_empty());
         if self.view.has_selection() {
             ui.ctx().copy_text(self.view.selected_text());
         } else if self.is_busy() {
             self.cancel();
-        } else if !selected_in_input {
+        } else if !self.has_selected_input(ui, input_id) {
             self.view
                 .push(Style::Input, &format!("{}> {}^C", self.cwd, self.input));
             self.input.clear();
         }
     }
 
-    fn show_input(&mut self, ui: &mut Ui, id: Id, machine: &Machine, tasks: &Tasks) -> bool {
+    fn has_selected_input(&self, ui: &Ui, input_id: Id) -> bool {
+        !text_field::selected_text(ui.ctx(), input_id, &self.input).is_empty()
+    }
+
+    fn show_input(
+        &mut self,
+        ui: &mut Ui,
+        id: Id,
+        active: bool,
+        machine: &Machine,
+        lang: Lang,
+        tasks: &Tasks,
+    ) -> bool {
         let mut submitted = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -227,8 +263,12 @@ impl Terminal {
             let prompt = RichText::new(format!("{}> ", self.cwd)).font(font.clone());
             ui.label(prompt.color(theme::MINT));
 
-            let focused = ui.memory(|m| m.has_focus(id));
-            let pressed = |key| focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+            // Typing and pasting always work in the front terminal, wherever it was last clicked.
+            if active && ui.memory(|m| m.focused().is_none()) {
+                ui.memory_mut(|m| m.request_focus(id));
+            }
+            let listening = ui.memory(|m| m.has_focus(id)) && !egui::Popup::is_any_open(ui.ctx());
+            let pressed = |key| listening && ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
             let before = self.input.clone();
             if pressed(Key::Tab) {
                 self.complete(machine, tasks);
@@ -242,33 +282,32 @@ impl Terminal {
             if pressed(Key::Escape) {
                 self.input.clear();
             }
-            if self.input != before || self.wants_focus {
-                let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-                let end = CCursor::new(self.input.chars().count());
-                state.cursor.set_char_range(Some(CCursorRange::one(end)));
-                state.store(ui.ctx(), id);
+            if std::mem::take(&mut self.replaced) || self.input != before {
+                text_field::move_to_end(ui.ctx(), id, &self.input);
             }
-            let edit = TextEdit::singleline(&mut self.input)
-                .id(id)
-                .font(font)
-                .frame(egui::Frame::NONE)
-                .margin(egui::Margin::ZERO)
-                .desired_width(f32::INFINITY)
-                .event_filter(EventFilter {
-                    tab: true,
-                    horizontal_arrows: true,
-                    vertical_arrows: true,
-                    escape: true,
-                });
-            let response = ui.add(edit);
+            let paste = Modifiers::COMMAND | Modifiers::SHIFT;
+            if listening && ui.input_mut(|i| i.consume_key(paste, Key::V)) {
+                text_field::request_paste(ui.ctx());
+            }
+            let response = text_field::show(ui, lang, id, &mut self.input, |ui, edit| {
+                let edit = edit
+                    .font(font)
+                    .frame(egui::Frame::NONE)
+                    .margin(egui::Margin::ZERO)
+                    .desired_width(f32::INFINITY)
+                    .event_filter(EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                    });
+                ui.add(edit)
+            });
             if response.changed() {
                 self.offers = None;
             }
             if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 submitted = true;
-            }
-            if std::mem::take(&mut self.wants_focus) {
-                response.request_focus();
             }
         });
         submitted

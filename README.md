@@ -31,7 +31,7 @@ or 11, 64-bit · nothing to install · no admin rights · no telemetry
 ## Features
 
 - **Disposable by default.** Each window is a fresh `C:\` that disappears when you close it.
-- **A terminal** with history, Tab completion, Ctrl+C and selectable text.
+- **A terminal** with history, Tab completion, copy and paste, and Ctrl+C to cancel.
 - **A file explorer** with sorting, copy, cut, paste, rename, delete and a text viewer. It stays in sync with the terminal.
 - **Fast Git clones** of public repositories, with live progress and a Cancel button.
 - **Light.** One small `.exe` that uses almost no CPU when idle.
@@ -126,16 +126,16 @@ will differ. Frame rates were measured on a 60 Hz screen, so 60 fps is the most 
 
 | What | Result |
 |---|---|
-| Window visible after starting | 170–186 ms (363 ms the first time) |
-| CPU when idle, over 20 seconds | 0.08% of one core |
-| Memory when idle | 67 MB (58 MB private) |
+| Window visible after starting | 171–172 ms (235 ms the first time) |
+| CPU when idle, over 20 seconds | below 0.1% of one core |
+| Memory when idle | 66 MB (59 MB private) |
 | Listing and sorting 50,000 files | 0.3 s, in the background |
 | Scrolling through 50,000 files | 60 fps; 99% of frames within 17.0 ms, worst 19.4 ms |
 | During the first 12 s of cloning `rust-lang/rust` | 60 fps; 99% of frames within 17.0 ms, worst 17.3 ms |
-| Window gone after closing | 14–16 ms |
-| Session deleted and app ended, empty session | 91–110 ms |
+| Window gone after closing | 14–18 ms |
+| Session deleted and app ended, empty session | 90–92 ms |
 | Closing during a clone, with 50,000 files in the session | window gone in 52 ms, Git stopped in 71 ms, all deleted in 5.3 s |
-| Size of the `.exe` | 7.5 MB |
+| Size of the `.exe` | 7.7 MB |
 
 A complete clone of `rust-lang/rust` took 32 seconds, and deleting it took 20 seconds. After you close a session that
 large, PoofPC keeps deleting in the background with no window until it is done.

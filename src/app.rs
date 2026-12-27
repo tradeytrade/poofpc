@@ -6,13 +6,12 @@ use crate::lang::Lang;
 use crate::shell::{Machine, Style};
 use crate::tasks::{Task, Tasks};
 use crate::terminal::Terminal;
+use crate::text_field;
 use crate::text_view::TextView;
 use crate::theme::{self, Icon};
 use crate::vpath::VPath;
 use crate::{clock, git};
-use eframe::egui::{
-    self, Align2, FontId, Id, Key, LayerId, Rect, RichText, Sense, TextEdit, Ui, pos2, vec2,
-};
+use eframe::egui::{self, Align2, FontId, Id, Key, LayerId, Rect, RichText, Sense, Ui, pos2, vec2};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const LOGO: &[u8] = include_bytes!("../assets/logo-256.png");
@@ -359,10 +358,13 @@ impl App {
                         }
                     }
                     Content::Viewer(v) => {
-                        if active && ui.input(|i| i.events.contains(&egui::Event::Copy)) {
+                        if active
+                            && v.view.has_selection()
+                            && ui.input(|i| i.events.contains(&egui::Event::Copy))
+                        {
                             ui.ctx().copy_text(v.view.selected_text());
                         }
-                        v.view.show(ui, self.lang, |_| {});
+                        v.view.show(ui, self.lang, |_| {}, |_| {});
                     }
                     Content::Clone(form) => {
                         if let Some(line) = form.show(ui, self.lang, self.machine.git.is_some()) {
@@ -458,9 +460,6 @@ impl Window {
         if let Some(layer) = self.layer {
             ctx.move_to_top(layer);
         }
-        if let Content::Terminal(t) = &mut self.content {
-            t.wants_focus = true;
-        }
     }
 }
 
@@ -498,11 +497,11 @@ impl CloneForm {
             "Address of a public repository:",
             "Dirección de un repositorio público:",
         ));
-        let edit = TextEdit::singleline(&mut self.url)
-            .hint_text("https://github.com/owner/project")
-            .desired_width(f32::INFINITY)
-            .margin(vec2(8.0, 6.0));
-        let response = ui.add(edit);
+        let id = ui.scope_id().with("url");
+        let response = text_field::show(ui, lang, id, &mut self.url, |ui, edit| {
+            let edit = edit.hint_text("https://github.com/owner/project");
+            ui.add(edit.desired_width(f32::INFINITY).margin(vec2(8.0, 6.0)))
+        });
         if std::mem::take(&mut self.wants_focus) {
             response.request_focus();
         }
@@ -609,7 +608,9 @@ mod tests {
         app: App,
         time: f64,
         shapes: Vec<egui::epaint::ClippedShape>,
+        /// Stands in for the Windows clipboard.
         copied: String,
+        paste_requested: bool,
     }
 
     fn desk() -> Desk {
@@ -632,6 +633,7 @@ mod tests {
             time: 0.0,
             shapes: Vec::new(),
             copied: String::new(),
+            paste_requested: false,
         };
         desk.frame(vec![]);
         desk
@@ -646,6 +648,9 @@ mod tests {
                 _ => None,
             });
             events.insert(0, Event::ModifiersChanged(modifiers.unwrap_or_default()));
+            if std::mem::take(&mut self.paste_requested) {
+                events.push(Event::Paste(self.copied.clone()));
+            }
             self.time += 0.05;
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 700.0))),
@@ -661,6 +666,10 @@ mod tests {
             });
             output.textures_delta.clear();
             self.shapes = output.shapes;
+            self.paste_requested = output
+                .viewport_output
+                .values()
+                .any(|v| v.commands.contains(&egui::ViewportCommand::RequestPaste));
             for command in output.platform_output.commands {
                 if let egui::OutputCommand::CopyText(text) = command {
                     self.copied = text;
@@ -775,6 +784,99 @@ mod tests {
             });
             self.frame(vec![]);
             self.frame(vec![]);
+        }
+
+        /// Ctrl+V or Shift+Insert, once Windows has delivered the text.
+        fn paste(&mut self, text: &str) {
+            text.clone_into(&mut self.copied);
+            self.frame(vec![Event::Paste(text.to_owned())]);
+            self.frame(vec![]);
+        }
+
+        fn choose(&mut self, at: Pos2, item: &str) {
+            self.click_with(at, PointerButton::Secondary, Modifiers::NONE);
+            self.frame(vec![]);
+            let item = self.find(item);
+            self.click(item);
+            self.frame(vec![]);
+            self.frame(vec![]);
+        }
+
+        /// Right-clicks the text field that has the focus.
+        fn choose_in_field(&mut self, item: &str) {
+            let id = self.ctx.memory(|m| m.focused()).expect("a focused field");
+            let rect = self.ctx.read_response(id).unwrap().rect;
+            self.choose(rect.left_center() + vec2(12.0, 0.0), item);
+        }
+
+        fn select_all(&mut self) {
+            self.key(Key::A, Modifiers::COMMAND);
+        }
+
+        fn terminal(&self) -> &Terminal {
+            let terminal = self.app.windows.iter().find_map(|w| match &w.content {
+                Content::Terminal(t) => Some(t),
+                _ => None,
+            });
+            terminal.unwrap()
+        }
+
+        fn explorer(&self) -> &Explorer {
+            let explorer = self.app.windows.iter().find_map(|w| match &w.content {
+                Content::Explorer(e) => Some(e),
+                _ => None,
+            });
+            explorer.unwrap()
+        }
+
+        fn output(&self) -> String {
+            let texts = self.texts().into_iter().map(|(t, _)| t);
+            texts.collect::<Vec<_>>().join("\n")
+        }
+
+        /// What every text field must do with the clipboard. `value` reads the focused field.
+        fn check_clipboard(&mut self, value: impl Fn(&Self) -> String) {
+            let long = format!("https://github.com/{}/{}", "o".repeat(39), "r".repeat(400));
+            for text in ["el ñandú, un pingüino y ¿una canción?", &long] {
+                self.select_all();
+                self.paste(text);
+                assert_eq!(value(self), text);
+            }
+            self.select_all();
+            self.paste("uno\tdos\u{1b}[31m\r\ntres\u{7}\n");
+            assert_eq!(value(self), "unodos[31m tres ");
+
+            // At the cursor, without touching the rest.
+            self.key(Key::Home, Modifiers::NONE);
+            self.paste("¡");
+            assert_eq!(value(self), "¡unodos[31m tres ");
+
+            // The menu keeps the selection: Copy copies it and Paste replaces it.
+            self.select_all();
+            self.paste("uno dos");
+            for _ in 0..3 {
+                self.key(Key::ArrowLeft, Modifiers::SHIFT);
+            }
+            self.choose_in_field("Copy");
+            assert_eq!(
+                (self.copied.as_str(), value(self).as_str()),
+                ("dos", "uno dos")
+            );
+            "años\n".clone_into(&mut self.copied);
+            self.choose_in_field("Paste");
+            assert_eq!(value(self), "uno años ");
+            // Without a selection the cursor stays where it was, and the field keeps the focus.
+            self.key(Key::End, Modifiers::NONE);
+            "fin".clone_into(&mut self.copied);
+            self.choose_in_field("Paste");
+            self.typed("!");
+            assert_eq!(value(self), "uno años fin!");
+
+            self.select_all();
+            self.frame(vec![Event::Copy]);
+            assert_eq!(self.copied, "uno años fin!");
+            self.frame(vec![Event::Cut]);
+            assert_eq!(value(self), "");
         }
 
         fn open_from_desktop(&mut self, name: &str) {
@@ -976,5 +1078,211 @@ mod tests {
         d.typed("exit");
         d.key(Key::Enter, Modifiers::NONE);
         d.wait("the window to close", |d| d.app.windows.is_empty());
+    }
+
+    /// Simulated input cannot notice this: without egui's `clipboard` feature every test below
+    /// passes, but the real app only has a private clipboard that no other program can see.
+    #[test]
+    fn the_app_is_built_with_the_windows_clipboard() {
+        let lock = include_str!("../Cargo.lock");
+        assert!(lock.contains("name = \"clipboard-win\""));
+    }
+
+    #[test]
+    fn pasting_and_copying_work_in_the_terminal() {
+        let mut d = desk();
+        d.open_from_desktop("Terminal");
+        d.check_clipboard(|d| d.terminal().input().to_owned());
+        "ñ".clone_into(&mut d.copied);
+        d.key(Key::V, Modifiers::COMMAND | Modifiers::SHIFT);
+        d.frame(vec![]);
+        assert_eq!(d.terminal().input(), "ñ");
+    }
+
+    #[test]
+    fn pasting_and_copying_work_in_the_address_bar() {
+        let mut d = desk();
+        d.open_from_desktop("Files");
+        let address = d.find("C:\\");
+        d.click(address);
+        d.check_clipboard(|d| d.explorer().address().to_owned());
+    }
+
+    #[test]
+    fn pasting_and_copying_work_while_renaming() {
+        let mut d = desk();
+        std::fs::write(d.root.join("a.txt"), "x").unwrap();
+        d.open_from_desktop("Files");
+        let file = d.find("a.txt");
+        d.click(file);
+        d.key(Key::F2, Modifiers::NONE);
+        d.frame(vec![]);
+        d.check_clipboard(|d| d.explorer().new_name().to_owned());
+        d.paste("ñandú.txt");
+        d.key(Key::Enter, Modifiers::NONE);
+        d.wait("the rename", |d| d.root.join("ñandú.txt").exists());
+    }
+
+    #[test]
+    fn a_new_folder_asks_for_its_name_and_a_pasted_one_replaces_the_suggestion() {
+        let mut d = desk();
+        d.open_from_desktop("Files");
+        d.find("This folder is empty");
+        let button = d.find("New folder");
+        d.click(button);
+        d.wait("the name field", |d| {
+            d.ctx.memory(|m| m.focused().is_some())
+        });
+        assert_eq!(d.explorer().new_name(), "New folder");
+        d.paste("Canción");
+        assert_eq!(d.explorer().new_name(), "Canción");
+        d.check_clipboard(|d| d.explorer().new_name().to_owned());
+        d.paste("Año nuevo");
+        d.key(Key::Enter, Modifiers::NONE);
+        d.wait("the name", |d| d.root.join("Año nuevo").is_dir());
+        assert!(!d.root.join("New folder").exists());
+    }
+
+    #[test]
+    fn pasting_and_copying_work_in_the_clone_form() {
+        let mut d = desk();
+        d.open_from_desktop("Clone a repo");
+        d.frame(vec![]);
+        d.check_clipboard(|d| match &d.app.windows[0].content {
+            Content::Clone(form) => form.url.clone(),
+            _ => panic!("the form closed"),
+        });
+    }
+
+    #[test]
+    fn a_pasted_command_waits_for_enter() {
+        let mut d = desk();
+        d.open_from_desktop("Terminal");
+        d.paste("mkdir uno\r\nmkdir dos\n");
+        for _ in 0..5 {
+            d.frame(vec![]);
+        }
+        assert_eq!(d.terminal().input(), "mkdir uno mkdir dos ");
+        assert!(!d.terminal().is_busy());
+        assert_eq!(std::fs::read_dir(&d.root).unwrap().count(), 0);
+        d.key(Key::Enter, Modifiers::NONE);
+        d.wait("the folders", |d| d.root.join("dos").is_dir());
+    }
+
+    #[test]
+    fn the_terminal_output_can_be_copied_and_pasting_there_goes_to_the_input() {
+        let mut d = desk();
+        d.open_from_desktop("Terminal");
+        let output = d.find("PoofPC terminal. Type help to see the commands.");
+        d.typed("echo ");
+        d.click(output);
+        d.paste("ñu");
+        assert_eq!(d.terminal().input(), "echo ñu");
+        " y más".clone_into(&mut d.copied);
+        d.choose(output, "Paste");
+        assert_eq!(d.terminal().input(), "echo ñu y más");
+        // The empty space below the text belongs to the terminal too.
+        "!".clone_into(&mut d.copied);
+        d.choose(output + vec2(0.0, 250.0), "Paste");
+        assert_eq!(d.terminal().input(), "echo ñu y más!");
+        d.key(Key::Backspace, Modifiers::NONE);
+        d.choose(output, "Select all");
+        d.choose(output, "Copy");
+        assert!(d.copied.starts_with("PoofPC terminal."), "{:?}", d.copied);
+
+        // Only the latest of the two possible selections counts.
+        d.select_all();
+        d.frame(vec![]);
+        d.frame(vec![Event::Copy]);
+        assert_eq!(d.copied, "echo ñu y más");
+        assert_eq!(
+            d.terminal().input(),
+            "echo ñu y más",
+            "nothing was cancelled"
+        );
+    }
+
+    #[test]
+    fn ctrl_c_cancels_only_when_nothing_is_selected() {
+        let mut d = desk();
+        d.open_from_desktop("Terminal");
+        d.typed("git clone https://10.255.255.1/a/b");
+        d.key(Key::Enter, Modifiers::NONE);
+        d.find("Cancel");
+        let output = d.find("PoofPC terminal. Type help to see the commands.");
+        d.choose(output, "Select all");
+        d.frame(vec![Event::Copy]);
+        d.frame(vec![]);
+        assert!(d.copied.contains("git clone https://10.255.255.1/a/b"));
+        assert!(d.terminal().is_busy() && !d.output().contains("Cancelled"));
+        d.click(output);
+        d.frame(vec![Event::Copy]);
+        d.find("Cancelled. The partial clone was deleted.");
+    }
+
+    #[test]
+    fn explorer_shortcuts_follow_the_focus() {
+        let mut d = desk();
+        std::fs::write(d.root.join("a.txt"), "x").unwrap();
+        d.open_from_desktop("Files");
+        let file = d.find("a.txt");
+        d.click(file);
+        d.frame(vec![Event::Copy]);
+        assert!(d.app.clipboard.as_ref().is_some_and(|c| !c.cut));
+
+        // In the address bar the same shortcuts only touch text.
+        let address = d.find("C:\\");
+        d.click(address);
+        d.select_all();
+        d.frame(vec![Event::Copy]);
+        assert_eq!(d.copied, "C:\\");
+        d.frame(vec![Event::Cut]);
+        assert_eq!(d.explorer().address(), "");
+        d.paste("C:\\música");
+        assert_eq!(d.explorer().address(), "C:\\música");
+        assert!(d.app.clipboard.as_ref().is_some_and(|c| !c.cut));
+        std::thread::sleep(Duration::from_millis(50));
+        d.frame(vec![]);
+        assert_eq!(std::fs::read_dir(&d.root).unwrap().count(), 1);
+
+        // Back in the list they act on files again.
+        d.click(file);
+        d.paste("C:\\a.txt");
+        d.find("a (2).txt");
+        d.click(file);
+        d.frame(vec![Event::Cut]);
+        assert!(d.app.clipboard.as_ref().is_some_and(|c| c.cut));
+    }
+
+    #[test]
+    fn enter_in_the_address_bar_does_not_open_the_selected_folder() {
+        let mut d = desk();
+        std::fs::create_dir(d.root.join("música")).unwrap();
+        std::fs::create_dir(d.root.join("other")).unwrap();
+        d.open_from_desktop("Files");
+        let other = d.find("other");
+        d.click(other);
+        let address = d.find("C:\\");
+        d.click(address);
+        d.select_all();
+        d.paste("C:\\música\r\n");
+        d.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(d.explorer().folder().to_string(), "C:\\música");
+    }
+
+    #[test]
+    fn copying_nothing_in_the_viewer_keeps_the_clipboard() {
+        let mut d = desk();
+        std::fs::write(d.root.join("a.txt"), "hola").unwrap();
+        d.open_from_desktop("Files");
+        let file = d.find("a.txt");
+        d.double_click(file);
+        let text = d.find("hola");
+        "keep me".clone_into(&mut d.copied);
+        d.frame(vec![Event::Copy]);
+        assert_eq!(d.copied, "keep me");
+        d.choose(text, "Select all");
+        d.frame(vec![Event::Copy]);
+        assert_eq!(d.copied, "hola");
     }
 }

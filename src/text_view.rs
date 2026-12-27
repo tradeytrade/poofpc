@@ -162,8 +162,18 @@ impl TextView {
         }
     }
 
-    /// Shows the text, with `footer` right below its last line.
-    pub fn show(&mut self, ui: &mut Ui, lang: Lang, footer: impl FnOnce(&mut Ui)) {
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    /// Shows the text, with `footer` right below its last line. `menu` adds to the right-click menu.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        lang: Lang,
+        menu: impl FnOnce(&mut Ui),
+        footer: impl FnOnce(&mut Ui),
+    ) {
         let font = FontId::monospace(theme::MONO_SIZE);
         let (char_width, row_height) =
             ui.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font) + 2.0));
@@ -183,8 +193,16 @@ impl TextView {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let width = ui.available_width();
                 let size = vec2(width, text_height);
-                let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
-                let response = response.on_hover_cursor(CursorIcon::Text);
+                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                // The empty space below the text reacts to the mouse as well.
+                let bottom = rect.bottom().max(ui.clip_rect().bottom());
+                let response = ui
+                    .interact(
+                        rect.with_max_y(bottom),
+                        ui.scope_id().with("text"),
+                        Sense::click_and_drag(),
+                    )
+                    .on_hover_cursor(CursorIcon::Text);
                 let place_at = |view: &Self, p: egui::Pos2| {
                     let row = ((p.y - rect.top()) / row_height).max(0.0) as usize;
                     let row = row.min(view.total_rows().saturating_sub(1));
@@ -223,6 +241,7 @@ impl TextView {
                         ui.ctx().copy_text(self.selected_text());
                         ui.close();
                     }
+                    menu(ui);
                     if ui
                         .button(lang.t("Select all", "Seleccionar todo"))
                         .clicked()
