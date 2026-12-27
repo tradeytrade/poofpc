@@ -26,60 +26,91 @@ pub enum PathError {
     Io(io::ErrorKind),
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct Resolved {
-    pub virt: VPath,
-    pub real: PathBuf,
-}
+const SEPARATORS: [char; 2] = ['\\', '/'];
 
-/// Turns user input into a path inside `files_root`, or rejects it.
-///
-/// `..` is resolved on the text alone, which is sound because links are never accepted.
-pub fn resolve(files_root: &Path, cwd: &VPath, input: &str) -> Result<Resolved, PathError> {
-    let is_sep = |c| c == '\\' || c == '/';
-    let mut rest = input;
-    let mut parts = cwd.0.clone();
+impl VPath {
+    /// Applies user input to this folder, as `cd` would. Only checks the text, not the disk.
+    ///
+    /// `..` can be resolved on the text alone because `resolve` never accepts links.
+    pub fn join(&self, input: &str) -> Result<VPath, PathError> {
+        let mut rest = input;
+        let mut parts = self.0.clone();
+        let drive = rest.as_bytes().first().filter(|c| c.is_ascii_alphabetic());
+        if rest.starts_with(SEPARATORS) {
+            if rest[1..].starts_with(SEPARATORS) {
+                return Err(PathError::Unc);
+            }
+            parts.clear();
+        } else if let (Some(letter), Some(b':')) = (drive, rest.as_bytes().get(1)) {
+            if !letter.eq_ignore_ascii_case(&b'c') {
+                return Err(PathError::OtherDrive);
+            }
+            rest = &rest[2..];
+            if !rest.is_empty() && !rest.starts_with(SEPARATORS) {
+                return Err(PathError::InvalidName);
+            }
+            parts.clear();
+        }
+        for part in rest.split(SEPARATORS) {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop().ok_or(PathError::Outside)?;
+                }
+                name => {
+                    check_name(name)?;
+                    parts.push(name.to_owned());
+                }
+            }
+        }
+        Ok(VPath(parts))
+    }
 
-    if rest.starts_with(is_sep) {
-        if rest[1..].starts_with(is_sep) {
-            return Err(PathError::Unc);
-        }
-        parts.clear();
-    } else if rest.as_bytes().get(1) == Some(&b':') && rest.as_bytes()[0].is_ascii_alphabetic() {
-        if !rest.as_bytes()[0].eq_ignore_ascii_case(&b'c') {
-            return Err(PathError::OtherDrive);
-        }
-        rest = &rest[2..];
-        if !rest.is_empty() && !rest.starts_with(is_sep) {
+    /// An item directly inside this folder. `name` must be a plain name, not a path.
+    pub fn child(&self, name: &str) -> Result<VPath, PathError> {
+        if name.is_empty() || name.contains(SEPARATORS) {
             return Err(PathError::InvalidName);
         }
-        parts.clear();
+        check_name(name)?;
+        let mut parts = self.0.clone();
+        parts.push(name.to_owned());
+        Ok(VPath(parts))
     }
 
-    for part in rest.split(is_sep) {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop().ok_or(PathError::Outside)?;
-            }
-            name => {
-                check_name(name)?;
-                parts.push(name.to_owned());
-            }
+    pub fn parent(&self) -> Option<VPath> {
+        let (_, above) = self.0.split_last()?;
+        Some(VPath(above.to_vec()))
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        self.0.last().map(String::as_str)
+    }
+
+    pub fn is_root(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// The real location of `path`. Fails if any existing part of it is a link.
+///
+/// Call it right before each use of the result: what is on disk may have changed since last time.
+pub fn resolve(files_root: &Path, path: &VPath) -> Result<PathBuf, PathError> {
+    let real = resolve_entry(files_root, path)?;
+    reject_link(&real)?;
+    Ok(real)
+}
+
+/// Like `resolve`, but the last component itself may be a link. Only for deleting that link.
+pub fn resolve_entry(files_root: &Path, path: &VPath) -> Result<PathBuf, PathError> {
+    let mut real = files_root.to_path_buf();
+    let mut exists = reject_link(&real)?;
+    for (i, part) in path.0.iter().enumerate() {
+        real.push(part);
+        if i + 1 < path.0.len() {
+            exists = exists && reject_link(&real)?;
         }
     }
-
-    let mut real = files_root.to_path_buf();
-    reject_link(&real)?;
-    let mut exists = true;
-    for part in &parts {
-        real.push(part);
-        exists = exists && reject_link(&real)?;
-    }
-    Ok(Resolved {
-        virt: VPath(parts),
-        real,
-    })
+    Ok(real)
 }
 
 fn check_name(name: &str) -> Result<(), PathError> {
@@ -141,10 +172,16 @@ mod tests {
         VPath(parts.iter().map(|s| s.to_string()).collect())
     }
 
+    fn resolve(root: &Path, cwd: &VPath, input: &str) -> Result<(VPath, PathBuf), PathError> {
+        let virt = cwd.join(input)?;
+        let real = super::resolve(root, &virt)?;
+        Ok((virt, real))
+    }
+
     /// Resolves from `C:\docs\work` and returns the path the user would see.
     fn shown(input: &str) -> Result<String, PathError> {
         let r = root();
-        resolve(r.path(), &at(&["docs", "work"]), input).map(|x| x.virt.to_string())
+        resolve(r.path(), &at(&["docs", "work"]), input).map(|x| x.0.to_string())
     }
 
     #[test]
@@ -176,7 +213,7 @@ mod tests {
     fn real_path_is_the_root_plus_the_visible_components() {
         let r = root();
         let got = resolve(r.path(), &at(&["docs"]), r"..\a\b.txt").unwrap();
-        assert_eq!(got.real, r.path().join("a").join("b.txt"));
+        assert_eq!(got.1, r.path().join("a").join("b.txt"));
     }
 
     #[test]
@@ -330,5 +367,30 @@ mod tests {
                 "input {input:?}"
             );
         }
+    }
+
+    #[test]
+    fn child_accepts_plain_names_only() {
+        let dir = at(&["docs"]);
+        assert_eq!(dir.child("a b.txt").unwrap(), at(&["docs", "a b.txt"]));
+        for bad in ["", ".", "..", r"a\b", "a/b", r"\a", "a*", "x."] {
+            assert_eq!(dir.child(bad), Err(PathError::InvalidName), "{bad:?}");
+        }
+        assert_eq!(dir.child("nul"), Err(PathError::Device));
+        assert_eq!(dir.child("C:"), Err(PathError::Stream));
+    }
+
+    #[test]
+    fn only_resolve_entry_accepts_a_link_and_only_as_the_last_component() {
+        let r = root();
+        let outside = root();
+        junction::create(outside.path(), r.path().join("jump")).unwrap();
+        let jump = at(&["jump"]);
+        assert_eq!(super::resolve(r.path(), &jump), Err(PathError::Link));
+        assert_eq!(resolve_entry(r.path(), &jump), Ok(r.path().join("jump")));
+        assert_eq!(
+            resolve_entry(r.path(), &at(&["jump", "x"])),
+            Err(PathError::Link)
+        );
     }
 }

@@ -104,10 +104,16 @@ fn real_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Neither `sessions` nor the `PoofPC` folder above it may be a link.
+fn real_root(root: &Path) -> io::Result<()> {
+    real_dir(root.parent().unwrap_or(root))?;
+    real_dir(root)
+}
+
 /// Deletes sessions left behind by crashed instances. Sessions in use are not touched.
 pub fn clean_leftovers(root: &Path) -> CleanReport {
     let mut report = CleanReport::default();
-    if real_dir(root).is_err() || root.parent().is_some_and(|app| real_dir(app).is_err()) {
+    if real_root(root).is_err() {
         return report;
     }
     let Ok(root) = fs::canonicalize(root) else {
@@ -118,7 +124,11 @@ pub fn clean_leftovers(root: &Path) -> CleanReport {
     };
     for entry in entries.flatten() {
         let dir = entry.path();
-        if verify_target(&root, &dir).is_ok() && in_use(&dir) {
+        // The lock check must never be skipped: a session that has no marker yet may gain one, and
+        // so become deletable, between two looks at it.
+        if verify_target(&root, &dir).is_err() {
+            report.refused += 1;
+        } else if in_use(&dir) {
             report.in_use += 1;
         } else if delete_session(&root, &dir).is_ok() {
             report.deleted += 1;
@@ -141,6 +151,9 @@ fn in_use(dir: &Path) -> bool {
 fn verify_target(root: &Path, target: &Path) -> Result<(), Refusal> {
     if target.parent() != Some(root) {
         return Err(Refusal::NotDirectChild);
+    }
+    if real_root(root).is_err() {
+        return Err(Refusal::Link);
     }
     let name = target.file_name().and_then(|n| n.to_str());
     if !name.is_some_and(|n| Uuid::parse_str(n).is_ok_and(|id| id.to_string() == n)) {
@@ -176,7 +189,7 @@ fn delete_session(root: &Path, target: &Path) -> Result<(), Refusal> {
 }
 
 /// Antivirus and indexers hold files open for moments, so failures are retried for about 3 seconds.
-fn with_retries(mut remove: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+pub fn with_retries(mut remove: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     let mut delay = Duration::from_millis(25);
     loop {
         match remove() {
@@ -622,5 +635,155 @@ pub mod tests {
         assert!(files.join("work.txt").exists(), "kill leaves files behind");
         assert_eq!(clean_leftovers(&f.root).deleted, 1);
         assert!(!files.parent().unwrap().exists());
+    }
+
+    /// Other instances clean up in a loop while this one creates, uses and closes sessions.
+    #[test]
+    fn cleaning_never_touches_sessions_being_created_or_deleted_by_others() {
+        let f = fixture();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    while !stop.load(relaxed) {
+                        clean_leftovers(&f.root);
+                    }
+                });
+            }
+            let result = std::panic::catch_unwind(|| {
+                for i in 0..400 {
+                    let s = Session::create(&f.root).expect("create while others clean");
+                    let mine = s.files().join("mine.txt");
+                    fs::write(&mine, "x").expect("write while others clean");
+                    std::thread::yield_now();
+                    assert!(mine.exists(), "live session {i} lost its files");
+                    assert!(s.dir.join(LOCK).exists() && s.dir.join(MARKER).exists());
+                    let dir = s.dir.clone();
+                    let _ = s.close();
+                    clean_leftovers(&f.root);
+                    assert!(!dir.join(FILES).exists(), "closed session {i} kept files");
+                }
+            });
+            stop.store(true, relaxed);
+            result.unwrap();
+        });
+    }
+
+    /// Every intermediate state of `Session::create`, frozen while another instance cleans up.
+    #[test]
+    fn cleaning_leaves_every_stage_of_session_creation_alone() {
+        let f = fixture();
+        let dir = f.root.join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        assert_eq!(clean_leftovers(&f.root).deleted, 0);
+        let lock = fs::File::create_new(dir.join(LOCK)).unwrap();
+        assert_eq!(clean_leftovers(&f.root).deleted, 0);
+        lock.try_lock().unwrap();
+        assert_eq!(clean_leftovers(&f.root).deleted, 0);
+        fs::write(dir.join(MARKER), "").unwrap();
+        assert_eq!(clean_leftovers(&f.root).in_use, 1);
+        fs::create_dir(dir.join(FILES)).unwrap();
+        assert_eq!(clean_leftovers(&f.root).in_use, 1);
+        assert!(dir.join(LOCK).exists() && dir.join(MARKER).exists() && dir.join(FILES).exists());
+    }
+
+    /// `create` must lock before it marks: otherwise "marker without lock" could be a live session.
+    #[test]
+    fn a_marker_is_never_visible_before_the_lock_is_held() {
+        let f = fixture();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        let mut seen = 0;
+        std::thread::scope(|scope| {
+            // Returned, not dropped, so that every lock stays held until the scan below is over.
+            let creator = scope.spawn(|| {
+                let mut live = Vec::new();
+                for _ in 0..500 {
+                    live.push(Session::create(&f.root).unwrap());
+                }
+                stop.store(true, relaxed);
+                live
+            });
+            while !stop.load(relaxed) {
+                for entry in fs::read_dir(&f.root).unwrap().flatten() {
+                    if entry.path().join(MARKER).exists() {
+                        assert!(in_use(&entry.path()), "marked but not locked");
+                        seen += 1;
+                    }
+                }
+            }
+            drop(creator.join().unwrap());
+        });
+        assert!(seen > 0);
+    }
+
+    #[test]
+    fn two_instances_deleting_the_same_leftover_both_finish() {
+        let f = fixture();
+        for _ in 0..10 {
+            let s = Session::create(&f.root).unwrap();
+            for d in 0..10 {
+                let sub = s.files().join(format!("d{d}"));
+                fs::create_dir(&sub).unwrap();
+                for n in 0..10 {
+                    fs::write(sub.join(format!("{n}.txt")), "x").unwrap();
+                }
+            }
+            let dir = s.dir.clone();
+            drop(s);
+            std::thread::scope(|scope| {
+                for _ in 0..3 {
+                    scope.spawn(|| clean_leftovers(&f.root));
+                }
+            });
+            assert!(!dir.exists());
+        }
+    }
+
+    /// `PoofPC` or `sessions` replaced by a link to a folder that holds a genuine dead session.
+    #[test]
+    fn nothing_is_deleted_or_created_through_a_linked_app_or_sessions_folder() {
+        fn junction(target: &Path, link: &Path) {
+            junction::create(target, link).unwrap();
+        }
+        fn symlink(target: &Path, link: &Path) {
+            std::os::windows::fs::symlink_dir(target, link).unwrap();
+        }
+        let f = fixture();
+        let probe = f.outside.join("probe");
+        let mut kinds = vec![("junction", junction as fn(&Path, &Path))];
+        if symlink_file(&f.outside.join("canary.txt"), &probe) {
+            kinds.push(("symlink", symlink));
+        }
+        let dead = f.leftover();
+        fs::write(dir_file(&dead), "alive").unwrap();
+        let name = dead.file_name().unwrap();
+        for (kind, make_link) in kinds {
+            let base = f.root.parent().unwrap().parent().unwrap().join(kind);
+            // PoofPC is the link.
+            fs::create_dir(&base).unwrap();
+            make_link(f.root.parent().unwrap(), &base.join("PoofPC"));
+            // sessions is the link.
+            fs::create_dir_all(base.join("b").join("PoofPC")).unwrap();
+            make_link(&f.root, &base.join("b").join("PoofPC").join("sessions"));
+            for root in [
+                base.join("PoofPC").join("sessions"),
+                base.join("b").join("PoofPC").join("sessions"),
+            ] {
+                assert_eq!(clean_leftovers(&root), CleanReport::default(), "{kind}");
+                assert!(
+                    matches!(delete_session(&root, &root.join(name)), Err(Refusal::Link)),
+                    "{kind} {root:?}"
+                );
+                assert!(Session::create(&root).is_err(), "{kind}");
+                assert_eq!(fs::read_to_string(dir_file(&dead)).unwrap(), "alive");
+                assert_eq!(fs::read_dir(&f.root).unwrap().count(), 1);
+            }
+        }
+    }
+
+    fn dir_file(session: &Path) -> PathBuf {
+        session.join(FILES).join("precious.txt")
     }
 }

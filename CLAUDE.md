@@ -16,12 +16,16 @@ Tagline: "A tiny disposable PC. Close it and poof, it's gone."
 - Close: hide window, stop jobs, kill children (Job Object), release lock, delete session, exit.
 - Startup: delete unlocked leftovers in the background. Never touch a session in use by another instance.
 - Before deleting, verify: direct child of the sessions folder, not a link, valid UUID name, contains the marker.
+- Neither `PoofPC\` nor `sessions\` may be a link. The lock check is never skipped. Creation locks before it marks.
 - Only `files\` is ever deleted recursively, with `std::fs::remove_dir_all`. Everything else is removed by exact name.
 - Normal deletion, not forensic erasure.
 
 ## Paths and files
-- Every user path goes through `vpath::resolve`. It rejects escaping `..`, UNC, other drives, device names,
-  alternate data streams, symlinks and junctions. No second resolver.
+- Every user path goes through `vpath`: `VPath::join` checks the text, `vpath::resolve` checks the disk right before
+  each use. They reject escaping `..`, UNC, other drives, device names, alternate data streams, symlinks and
+  junctions. No second resolver.
+- Never delete `files\` itself, only items inside it. Deleting a link removes the link, never its target.
+  Re-check the path immediately before deleting.
 - Terminal and explorer share one file-operations module.
 - Terminal commands are implemented in Rust. Never call cmd.exe or PowerShell.
 - `ipconfig` output is simulated and labelled so. Never touch real network settings.
