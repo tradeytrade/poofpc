@@ -1989,6 +1989,7 @@ name = "poofpc"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "image",
  "junction",
  "tempfile",
  "uuid",

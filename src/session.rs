@@ -34,7 +34,7 @@ pub enum Refusal {
     Link,
     NoMarker,
     UnexpectedContent,
-    Io(io::Error),
+    Io(#[allow(dead_code)] io::Error),
 }
 
 impl From<io::Error> for Refusal {
