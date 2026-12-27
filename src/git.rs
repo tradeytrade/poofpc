@@ -937,4 +937,19 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(20));
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     }
+
+    #[test]
+    #[ignore = "needs the network and about 1 GB of disk space"]
+    fn network_large_repository_clones_completely_and_can_be_deleted() {
+        let (_tmp, root) = session();
+        let start = Instant::now();
+        let (result, text) = run_in(&root, "clone https://github.com/rust-lang/rust");
+        assert!(result.is_ok(), "{text}");
+        let cloned = start.elapsed();
+        assert!(root.join(r"rust\library\std\src\lib.rs").exists());
+        let start = Instant::now();
+        fsops::delete(&root, &VPath::default().child("rust").unwrap(), Delete::Any).unwrap();
+        println!("cloned in {cloned:?}, deleted in {:?}", start.elapsed());
+        assert!(!root.join("rust").exists());
+    }
 }

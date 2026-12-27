@@ -1,0 +1,38 @@
+# Contributing
+
+Thanks for your interest! Small, focused pull requests are the easiest to review.
+
+## Setup
+
+You need Windows 10 or 11, stable Rust with the MSVC toolchain, and [Git for Windows](https://git-scm.com).
+
+```powershell
+cargo run
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+Tests that create symbolic links skip themselves if your account may not create them. Turn on Windows Developer
+Mode to run them. They always run in CI. A few tests need the network and only run on request:
+
+```powershell
+cargo test network -- --ignored
+```
+
+## Ground rules
+
+- Read [CLAUDE.md](CLAUDE.md). It holds the project's rules, whether or not you use an AI assistant.
+- Changes to deletion, path checks or the Git allowlist need tests that fail without the change.
+- Never claim or imply that PoofPC is a sandbox, and never run files from a session.
+- Keep file, Git and deletion work off the UI thread.
+- Add visible text in both English and Spanish.
+
+## Developer tools
+
+These are compiled only with the `dev` feature and are not part of a release:
+
+```powershell
+cargo run --release --features dev -- --screenshots shots        # add --es for Spanish
+cargo run --release --features dev -- --measure report.txt
+```

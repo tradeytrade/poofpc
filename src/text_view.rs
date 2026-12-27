@@ -180,6 +180,7 @@ impl TextView {
             })
             .stick_to_bottom(true)
             .show_viewport(ui, |ui, viewport| {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 let width = ui.available_width();
                 let size = vec2(width, text_height);
                 let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());

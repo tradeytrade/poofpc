@@ -301,10 +301,10 @@ impl Shell<'_> {
         let folders = entries.iter().filter(|e| e.is_dir).count();
         let bytes: u64 = entries.iter().map(|e| e.size).sum();
         let summary = format!(
-            "{} {}, {folders} {}, {}",
+            "{}: {}   {}: {folders}   {}",
+            self.lang.t("Files", "Archivos"),
             entries.len() - folders,
-            self.lang.t("files", "archivos"),
-            self.lang.t("folders", "carpetas"),
+            self.lang.t("Folders", "Carpetas"),
             size(bytes)
         );
         self.line(Style::Dim, summary);
@@ -624,7 +624,7 @@ mod tests {
             dir.contains("<DIR>  docs") && dir.contains("c.txt"),
             "{dir}"
         );
-        assert!(dir.ends_with("1 files, 2 folders, 21 B"), "{dir}");
+        assert!(dir.ends_with("Files: 1   Folders: 2   21 B"), "{dir}");
         assert_eq!(
             pc.run("tree"),
             "C:\\\n├── docs\n├── my files\n│   └── a.txt\n└── c.txt"

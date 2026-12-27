@@ -11,8 +11,7 @@ use crate::theme::{self, Icon};
 use crate::vpath::VPath;
 use crate::{clock, git};
 use eframe::egui::{
-    self, Align2, FontId, Id, Key, LayerId, Rect, RichText, Sense, TextEdit, Ui, ViewportCommand,
-    pos2, vec2,
+    self, Align2, FontId, Id, Key, LayerId, Rect, RichText, Sense, TextEdit, Ui, pos2, vec2,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -70,6 +69,11 @@ impl App {
         theme::apply(ctx);
         let logo = eframe::icon_data::from_png_bytes(LOGO).expect("the logo is a valid PNG");
         let size = [logo.width as usize, logo.height as usize];
+        // Mipmaps keep the logo smooth when the taskbar shows it much smaller.
+        let smooth = egui::TextureOptions {
+            mipmap_mode: Some(egui::TextureFilter::Linear),
+            ..egui::TextureOptions::LINEAR
+        };
         let logo = egui::ColorImage::from_rgba_unmultiplied(size, &logo.rgba);
         Self {
             machine,
@@ -80,7 +84,7 @@ impl App {
             version: 0,
             clipboard: None,
             selected_icon: None,
-            logo: ctx.load_texture("logo", logo, egui::TextureOptions::LINEAR),
+            logo: ctx.load_texture("logo", logo, smooth),
             was_focused: true,
             #[cfg(feature = "dev")]
             dev: None,
@@ -575,11 +579,6 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if ctx.input(|i| i.viewport().close_requested()) {
-            // The window goes away at once. `main` deletes the session afterwards.
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            self.tasks.cancel_all();
-        }
         self.update(ctx);
     }
 
@@ -589,6 +588,7 @@ impl eframe::App for App {
         self.draw(ui);
     }
 
+    /// The window is closing. `main` deletes the session once it is gone.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.tasks.cancel_all();
     }
@@ -889,7 +889,7 @@ mod tests {
         d.find("There is no recycle bin");
         let delete = d.find("Delete");
         d.click(delete);
-        d.find("1 items");
+        d.find("Items: 1");
         assert!(!d.root.join("a.txt").exists() && d.root.join("b.txt").exists());
     }
 

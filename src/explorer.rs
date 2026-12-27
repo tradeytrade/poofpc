@@ -407,11 +407,11 @@ impl Explorer {
                     } else if let Some(error) = &self.error {
                         ui.colored_label(theme::WARM, error);
                     } else if let Some(entries) = entries {
-                        let items = lang.t("items", "elementos");
-                        let mut text = format!("{} {items}", entries.len());
+                        let mut text =
+                            format!("{}: {}", lang.t("Items", "Elementos"), entries.len());
                         if !self.selected.is_empty() {
-                            let n = self.selected.len();
-                            text += &format!("  ·  {n} {}", lang.t("selected", "seleccionados"));
+                            let selected = lang.t("Selected", "Seleccionados");
+                            text += &format!("  ·  {selected}: {}", self.selected.len());
                         }
                         ui.weak(text);
                     } else {

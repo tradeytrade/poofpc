@@ -23,6 +23,9 @@ windows-sys = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[build-dependencies]
+winresource = "0.1.34"
+
 [features]
 # Developer tools: `--screenshots <dir>` and `--measure <file>`. Never part of a release.
 dev = ["dep:image"]
