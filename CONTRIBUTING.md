@@ -22,8 +22,12 @@ cargo test network -- --ignored
 
 ## Ground rules
 
-- Read [CLAUDE.md](CLAUDE.md). It holds the project's rules, whether or not you use an AI assistant.
-- Changes to deletion, path checks or the Git allowlist need tests that fail without the change.
+- Prefer the simplest solution, with few dependencies. No admin rights and no telemetry.
+- Changes to deletion, path checks or the Git allowlist need tests that fail without the change. Tests only touch
+  folders they created themselves.
+- Every path a user can influence goes through `src/vpath.rs`, right before it is used. There is no second resolver.
+- Sessions are only deleted by `src/session.rs`, after all its checks. Its lock check is never skipped.
+- Commands are written in Rust. Never call `cmd.exe` or PowerShell, and only run Git through `src/git.rs`.
 - Never claim or imply that PoofPC is a sandbox, and never run files from a session.
 - Keep file, Git and deletion work off the UI thread.
 - Add visible text in both English and Spanish.

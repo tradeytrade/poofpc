@@ -1,3 +1,25 @@
-/target
-/screenshots-tmp
+# Build output
+/target/
+
+# Output of the developer tools
+/shots/
+/report.txt
+
+# Logs and temporary files
 *.log
+*.tmp
+*.bak
+*.orig
+*~
+
+# Editors and operating systems
+.idea/
+.vs/
+.vscode/
+*.swp
+Thumbs.db
+desktop.ini
+
+# Local notes and settings for AI assistants
+/CLAUDE.md
+/.claude/

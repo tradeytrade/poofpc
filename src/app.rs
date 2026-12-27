@@ -844,12 +844,12 @@ mod tests {
             }
             self.select_all();
             self.paste("uno\tdos\u{1b}[31m\r\ntres\u{7}\n");
-            assert_eq!(value(self), "unodos[31m tres ");
+            assert_eq!(value(self), "uno dos[31m tres ");
 
             // At the cursor, without touching the rest.
             self.key(Key::Home, Modifiers::NONE);
             self.paste("¡");
-            assert_eq!(value(self), "¡unodos[31m tres ");
+            assert_eq!(value(self), "¡uno dos[31m tres ");
 
             // The menu keeps the selection: Copy copies it and Paste replaces it.
             self.select_all();

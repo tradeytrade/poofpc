@@ -103,7 +103,7 @@ This is normal deletion, **not secure erasure**. Recovery software may be able t
 - Git cannot use private repositories, `push`, submodules or Git LFS.
 - Symbolic links are never followed, and links inside repositories become plain text files.
 - It needs a graphics driver with OpenGL 2.1 or newer, which some virtual machines and remote desktops lack.
-- It has only been tested by hand on Windows 11 so far. Windows 10 should work, but reports are welcome.
+- **It has only been tested on Windows 11.** Windows 10 should work, but nobody has tried it yet. Reports are welcome.
 - If PoofPC is killed in the instant it creates a session, an almost empty folder can stay behind.
 
 ### PoofPC or Windows Sandbox?
@@ -129,15 +129,15 @@ will differ. Frame rates were measured on a 60 Hz screen, so 60 fps is the most 
 | Window visible after starting | 171–172 ms (235 ms the first time) |
 | CPU when idle, over 20 seconds | below 0.1% of one core |
 | Memory when idle | 66 MB (59 MB private) |
-| Listing and sorting 50,000 files | 0.3 s, in the background |
-| Scrolling through 50,000 files | 60 fps; 99% of frames within 17.0 ms, worst 19.4 ms |
-| During the first 12 s of cloning `rust-lang/rust` | 60 fps; 99% of frames within 17.0 ms, worst 17.3 ms |
+| Listing and sorting 50,000 files | 0.1–0.3 s, in the background |
+| Scrolling through 50,000 files | 60 fps; 99% of frames within 17.0 ms, worst 18.0 ms |
+| During the first 12 s of cloning `rust-lang/rust` | 60 fps; 99% of frames within 17.0 ms, worst 18.2 ms |
 | Window gone after closing | 14–18 ms |
 | Session deleted and app ended, empty session | 90–92 ms |
-| Closing during a clone, with 50,000 files in the session | window gone in 52 ms, Git stopped in 71 ms, all deleted in 5.3 s |
+| Closing during a clone, with 50,000 files in the session | window gone in 52 ms, Git stopped in 61 ms, all deleted in 5.4 s |
 | Size of the `.exe` | 7.7 MB |
 
-A complete clone of `rust-lang/rust` took 32 seconds, and deleting it took 20 seconds. After you close a session that
+A complete clone of `rust-lang/rust` took 26 to 32 seconds, and deleting it 16 to 20 seconds. After you close a session that
 large, PoofPC keeps deleting in the background with no window until it is done.
 
 ## Build it yourself

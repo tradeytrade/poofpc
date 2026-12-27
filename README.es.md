@@ -106,7 +106,8 @@ Es un borrado normal, **no un borrado seguro**. Un programa de recuperación pod
 - Los enlaces simbólicos nunca se siguen, y los que hay en los repositorios se convierten en archivos de texto.
 - Necesita un controlador gráfico con OpenGL 2.1 o posterior, que falta en algunas máquinas virtuales y escritorios
   remotos.
-- Por ahora solo se ha probado a mano en Windows 11. En Windows 10 debería funcionar; se agradecen los comentarios.
+- **Solo se ha probado en Windows 11.** En Windows 10 debería funcionar, pero nadie lo ha probado aún. Se agradecen los
+  comentarios.
 - Si se fuerza el cierre de PoofPC en el instante en que crea una sesión, puede quedar una carpeta casi vacía.
 
 ### ¿PoofPC o Espacio aislado de Windows?
@@ -133,15 +134,15 @@ mostrar.
 | Ventana visible tras abrir | 171–172 ms (235 ms la primera vez) |
 | CPU en reposo, durante 20 segundos | menos del 0,1 % de un núcleo |
 | Memoria en reposo | 66 MB (59 MB privados) |
-| Listar y ordenar 50.000 archivos | 0,3 s, en segundo plano |
-| Desplazarse por 50.000 archivos | 60 fps; el 99 % de los fotogramas en 17,0 ms, el peor en 19,4 ms |
-| Durante los primeros 12 s de clonar `rust-lang/rust` | 60 fps; el 99 % de los fotogramas en 17,0 ms, el peor en 17,3 ms |
+| Listar y ordenar 50.000 archivos | 0,1–0,3 s, en segundo plano |
+| Desplazarse por 50.000 archivos | 60 fps; el 99 % de los fotogramas en 17,0 ms, el peor en 18,0 ms |
+| Durante los primeros 12 s de clonar `rust-lang/rust` | 60 fps; el 99 % de los fotogramas en 17,0 ms, el peor en 18,2 ms |
 | Ventana cerrada tras pulsar cerrar | 14–18 ms |
 | Sesión borrada y aplicación terminada, sesión vacía | 90–92 ms |
-| Cerrar durante una clonación, con 50.000 archivos en la sesión | ventana cerrada en 52 ms, Git detenido en 71 ms, todo borrado en 5,3 s |
+| Cerrar durante una clonación, con 50.000 archivos en la sesión | ventana cerrada en 52 ms, Git detenido en 61 ms, todo borrado en 5,4 s |
 | Tamaño del `.exe` | 7,7 MB |
 
-Clonar `rust-lang/rust` entero tardó 32 segundos, y borrarlo, 20 segundos. Tras cerrar una sesión tan grande, PoofPC
+Clonar `rust-lang/rust` entero tardó entre 26 y 32 segundos, y borrarlo, entre 16 y 20. Tras cerrar una sesión tan grande, PoofPC
 sigue borrando en segundo plano y sin ventana hasta terminar.
 
 ## Compílalo tú

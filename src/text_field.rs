@@ -62,12 +62,12 @@ pub fn request_paste(ctx: &Context) {
     ctx.send_viewport_cmd(ViewportCommand::RequestPaste);
 }
 
-/// Line breaks become spaces and other control characters go, so a paste can never press Enter.
+/// Line breaks and tabs become spaces and other control characters go, so a paste can never press Enter.
 fn one_line(text: &str) -> String {
     text.replace("\r\n", "\n")
         .chars()
         .map(|c| match c {
-            '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}' => ' ',
+            '\n' | '\r' | '\t' | '\u{85}' | '\u{2028}' | '\u{2029}' => ' ',
             c => c,
         })
         .filter(|c| !c.is_control())
@@ -110,9 +110,10 @@ mod tests {
     fn pasted_text_becomes_one_line_without_control_characters() {
         assert_eq!(one_line("a\r\nb\nc\rd\u{2028}e\u{85}f"), "a b c d e f");
         assert_eq!(
-            one_line("\u{1b}[31mx\u{0}\u{7}\u{8}\ty\u{7f}\u{9b}"),
+            one_line("\u{1b}[31mx\u{0}\u{7}\u{8}y\u{7f}\u{9b}"),
             "[31mxy"
         );
+        assert_eq!(one_line("a\tb\t\tc"), "a b  c");
         let url = format!("https://github.com/{}?a=1&b=%20#ñ", "x".repeat(5000));
         assert_eq!(one_line(&url), url);
         let spanish = "áéíóú ÁÉÍÓÚ ñÑ üÜ ¿¡ e\u{301} 😀";
