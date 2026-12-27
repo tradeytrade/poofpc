@@ -1,0 +1,26 @@
+[package]
+name = "poofpc"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "A tiny disposable PC. Close it and poof, it's gone."
+license = "MIT"
+publish = false
+
+[dependencies]
+uuid = { version = "1.30", features = ["v4"] }
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+junction = "1"
+tempfile = "3.27"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "symbols"
