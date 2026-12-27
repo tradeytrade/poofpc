@@ -86,6 +86,20 @@ impl VPath {
         self.0.last().map(String::as_str)
     }
 
+    pub fn parts(&self) -> &[String] {
+        &self.0
+    }
+
+    /// Windows ignores case when it compares names.
+    pub fn same_as(&self, other: &VPath) -> bool {
+        self.to_string().to_lowercase() == other.to_string().to_lowercase()
+    }
+
+    /// Whether this is strictly inside `other`.
+    pub fn is_below(&self, other: &VPath) -> bool {
+        self.0.len() > other.0.len() && VPath(self.0[..other.0.len()].to_vec()).same_as(other)
+    }
+
     pub fn is_root(&self) -> bool {
         self.0.is_empty()
     }

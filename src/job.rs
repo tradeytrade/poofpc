@@ -6,10 +6,15 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::{ChildExt, CommandExt};
 use std::process::{Child, Command};
 use std::ptr::null;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED, ResumeThread};
 
-pub struct Job(OwnedHandle);
+/// One piece of background work: the child processes it starts and its cancel flag.
+pub struct Job {
+    handle: OwnedHandle,
+    pub cancelled: AtomicBool,
+}
 
 fn check(ok: i32) -> io::Result<()> {
     if ok == 0 {
@@ -41,7 +46,10 @@ impl Job {
                 size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             )
         })?;
-        Ok(Self(handle))
+        Ok(Self {
+            handle,
+            cancelled: AtomicBool::new(false),
+        })
     }
 
     /// Starts `cmd` without a console window, inside the job from its first instruction.
@@ -51,7 +59,7 @@ impl Job {
             .spawn()?;
         // SAFETY: both handles are valid and owned for the duration of the call.
         let assigned = check(unsafe {
-            AssignProcessToJobObject(self.0.as_raw_handle(), child.as_raw_handle())
+            AssignProcessToJobObject(self.handle.as_raw_handle(), child.as_raw_handle())
         });
         // SAFETY: the thread handle is valid while `child` is alive.
         let resumed = assigned.and_then(|()| {
@@ -64,13 +72,22 @@ impl Job {
             let _ = child.kill();
             return Err(e);
         }
+        // `cancel` may have run just before the child joined the job.
+        if self.is_cancelled() {
+            self.cancel();
+        }
         Ok(child)
     }
 
     /// Kills every process in the job. Termination is asynchronous: wait on the `Child` if needed.
-    pub fn kill_all(&self) {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
         // SAFETY: the job handle is valid.
-        unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) };
+        unsafe { TerminateJobObject(self.handle.as_raw_handle(), 1) };
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
     }
 }
 
@@ -121,12 +138,20 @@ mod tests {
     }
 
     #[test]
-    fn kill_all_ends_running_children() {
+    fn cancel_ends_running_children() {
         let job = Job::new().unwrap();
         let mut child = job.spawn(&mut sleeper()).unwrap();
         std::thread::sleep(Duration::from_millis(200));
         assert!(child.try_wait().unwrap().is_none(), "child should be alive");
-        job.kill_all();
+        job.cancel();
+        assert!(exits_soon(&mut child));
+    }
+
+    #[test]
+    fn a_child_started_after_cancel_is_killed() {
+        let job = Job::new().unwrap();
+        job.cancel();
+        let mut child = job.spawn(&mut sleeper()).unwrap();
         assert!(exits_soon(&mut child));
     }
 
