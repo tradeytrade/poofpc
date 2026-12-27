@@ -44,7 +44,8 @@ jobs:
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item target/release/poofpc.exe dist/PoofPC.exe
           $hash = (Get-FileHash dist/PoofPC.exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  PoofPC.exe" | Out-File dist/PoofPC.exe.sha256 -Encoding ascii
+          # sha256sum -c needs a Unix line ending.
+          "$hash  PoofPC.exe`n" | Out-File dist/PoofPC.exe.sha256 -Encoding ascii -NoNewline
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}

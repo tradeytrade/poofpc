@@ -131,14 +131,14 @@ mostrar.
 
 | Qué | Resultado |
 |---|---|
-| Ventana visible tras abrir | 171–172 ms (235 ms la primera vez) |
+| Ventana visible tras abrir | 170–191 ms (233 ms la primera vez) |
 | CPU en reposo, durante 20 segundos | menos del 0,1 % de un núcleo |
-| Memoria en reposo | 66 MB (59 MB privados) |
+| Memoria en reposo | 67 MB (58 MB privados) |
 | Listar y ordenar 50.000 archivos | 0,1–0,3 s, en segundo plano |
 | Desplazarse por 50.000 archivos | 60 fps; el 99 % de los fotogramas en 17,0 ms, el peor en 18,0 ms |
 | Durante los primeros 12 s de clonar `rust-lang/rust` | 60 fps; el 99 % de los fotogramas en 17,0 ms, el peor en 18,2 ms |
-| Ventana cerrada tras pulsar cerrar | 14–18 ms |
-| Sesión borrada y aplicación terminada, sesión vacía | 90–92 ms |
+| Ventana cerrada tras pulsar cerrar | 15–16 ms |
+| Sesión borrada y aplicación terminada, sesión vacía | 91–93 ms |
 | Cerrar durante una clonación, con 50.000 archivos en la sesión | ventana cerrada en 52 ms, Git detenido en 61 ms, todo borrado en 5,4 s |
 | Tamaño del `.exe` | 7,7 MB |
 
