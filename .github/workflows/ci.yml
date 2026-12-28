@@ -23,6 +23,8 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo clippy --all-targets --locked --features dev -- -D warnings
       - run: cargo test --locked
+      - name: Test what needs the internet, such as installing a real package
+        run: cargo test --locked -- --ignored
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
