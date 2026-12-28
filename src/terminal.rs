@@ -20,6 +20,8 @@ pub struct Terminal {
     recalled: Option<usize>,
     task: Option<Task<Event>>,
     progress: Option<Progress>,
+    /// The pages that the running command offers.
+    servers: Vec<String>,
     completing: Option<Task<Vec<String>>>,
     /// The offered completions and which one is in the input.
     offers: Option<(Vec<String>, usize)>,
@@ -32,6 +34,8 @@ pub struct Terminal {
 pub struct Outcome {
     pub files_changed: bool,
     pub exit: bool,
+    /// A page to show in the browser.
+    pub page: Option<String>,
 }
 
 impl Terminal {
@@ -49,6 +53,7 @@ impl Terminal {
             recalled: None,
             task: None,
             progress: None,
+            servers: Vec::new(),
             completing: None,
             offers: None,
             replaced: false,
@@ -63,6 +68,10 @@ impl Terminal {
         if let Some(task) = &self.task {
             task.job.cancel();
         }
+    }
+
+    pub fn servers(&self) -> &[String] {
+        &self.servers
     }
 
     #[cfg(test)]
@@ -116,12 +125,20 @@ impl Terminal {
                     Event::Clear => self.view.clear(),
                     Event::Folder(folder) => self.cwd = folder,
                     Event::Progress(p) => self.progress = Some(p),
+                    Event::Server(address) => {
+                        // Only the first one opens by itself.
+                        if self.servers.is_empty() {
+                            outcome.page = Some(address.clone());
+                        }
+                        self.servers.push(address);
+                    }
                     Event::Exit => outcome.exit = true,
                 }
             }
             if done {
                 self.task = None;
                 self.progress = None;
+                self.servers.clear();
                 self.view.scroll_to_end = true;
                 outcome.files_changed = true;
             }

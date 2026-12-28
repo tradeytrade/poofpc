@@ -12,6 +12,7 @@ mod fsops;
 mod git;
 mod job;
 mod messages;
+mod pnpm;
 mod session;
 mod shell;
 mod tasks;

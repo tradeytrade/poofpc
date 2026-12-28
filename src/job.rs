@@ -180,6 +180,10 @@ impl Job {
             .collect()
     }
 
+    pub fn contains(&self, id: u32) -> bool {
+        self.open_member(id).is_some()
+    }
+
     /// Nothing if the process has ended, even if its id already belongs to a stranger.
     fn open_member(&self, id: u32) -> Option<OwnedHandle> {
         let access = PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;

@@ -3,6 +3,7 @@
 use crate::command_line::ParseError;
 use crate::fsops::FsError;
 use crate::git::Refusal;
+use crate::pnpm;
 use crate::vpath::PathError;
 use std::fmt::{Display, Formatter, Result};
 use std::io;
@@ -76,6 +77,37 @@ impl Display for Refusal {
             Refusal::Url => f.write_str("Only public https:// repositories can be cloned."),
             Refusal::Argument(a) => write!(f, "{a}: this argument is not allowed."),
         }
+    }
+}
+
+impl Display for pnpm::Refusal {
+    fn fmt(&self, f: &mut Formatter) -> Result {
+        match self {
+            pnpm::Refusal::Command => {
+                f.write_str("Usage: pnpm install | start | dev | build | test | run <script>")
+            }
+            pnpm::Refusal::MissingScript => f.write_str("Usage: pnpm run <script>"),
+            pnpm::Refusal::Argument(a) => write!(f, "{a}: this argument is not allowed."),
+        }
+    }
+}
+
+impl Display for pnpm::RunError {
+    fn fmt(&self, f: &mut Formatter) -> Result {
+        f.write_str(match self {
+            pnpm::RunError::Missing(pnpm::Missing::Node) => {
+                "Node.js is not installed on this PC. Get it at https://nodejs.org"
+            }
+            pnpm::RunError::Missing(pnpm::Missing::Pnpm) => {
+                "pnpm is not installed on this PC. To install it, run this in a Windows terminal: \
+                 npm install --global pnpm"
+            }
+            pnpm::RunError::NoProject => "There is no package.json in this folder.",
+            pnpm::RunError::Fs(e) => return e.fmt(f),
+            pnpm::RunError::Io(e) => return f.write_str(&io_error(e)),
+            pnpm::RunError::Failed => "pnpm reported an error.",
+            pnpm::RunError::Cancelled => "Stopped.",
+        })
     }
 }
 

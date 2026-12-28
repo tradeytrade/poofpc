@@ -17,6 +17,8 @@ jobs:
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
           rustup default stable
       - uses: Swatinem/rust-cache@v2
+      - name: Install pnpm, which some tests run
+        run: npm install --global pnpm@12
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo clippy --all-targets --locked --features dev -- -D warnings

@@ -149,6 +149,11 @@ impl App {
         }
     }
 
+    fn show_page(&mut self, ctx: &egui::Context, address: String) {
+        self.open_browser(ctx);
+        self.browser.go(address);
+    }
+
     fn launch(&mut self, ctx: &egui::Context, icon: Icon) {
         match icon {
             Icon::Terminal => {
@@ -174,17 +179,22 @@ impl App {
     /// Takes in the results of background work.
     fn update(&mut self, ctx: &egui::Context) {
         let mut changed = false;
+        let mut page = None;
         for window in &mut self.windows {
             match &mut window.content {
                 Content::Terminal(t) => {
                     let outcome = t.update();
                     changed |= outcome.files_changed;
                     window.open &= !outcome.exit;
+                    page = page.or(outcome.page);
                 }
                 Content::Explorer(e) => changed |= e.update().files_changed,
                 Content::Viewer(v) => v.update(),
                 Content::Clone(_) | Content::Browser | Content::About => {}
             }
+        }
+        if let Some(address) = page {
+            self.show_page(ctx, address);
         }
         let outcome = self.browser.update(ctx, &self.machine, &self.tasks);
         changed |= outcome.files_changed;
@@ -265,6 +275,7 @@ impl App {
     fn show_taskbar(&mut self, ui: &mut Ui) {
         let top = ui.ctx().top_layer_id();
         let mut launch = None;
+        let mut page = None;
         ui.horizontal_centered(|ui| {
             let logo = egui::Image::new(&self.logo).fit_to_exact_size(vec2(28.0, 28.0));
             if ui
@@ -293,6 +304,7 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.show_clock(ui);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    page = self.show_servers(ui);
                     self.show_window_buttons(ui, top);
                 });
             });
@@ -300,6 +312,34 @@ impl App {
         if let Some(icon) = launch {
             self.launch(ui.ctx(), icon);
         }
+        if let Some(address) = page {
+            self.show_page(ui.ctx(), address);
+        }
+    }
+
+    /// The running servers, each with a menu. Returns the address to open.
+    fn show_servers(&self, ui: &mut Ui) -> Option<String> {
+        let mut page = None;
+        for window in &self.windows {
+            let Content::Terminal(terminal) = &window.content else {
+                continue;
+            };
+            for address in terminal.servers() {
+                let name = address.split('/').nth(2).unwrap_or(address);
+                let title = RichText::new(format!("• {name}")).size(12.5);
+                ui.menu_button(title.color(theme::MINT), |ui| {
+                    if ui.button("Open").clicked() {
+                        page = Some(address.clone());
+                        ui.close();
+                    }
+                    if ui.button("Stop").clicked() {
+                        terminal.cancel();
+                        ui.close();
+                    }
+                });
+            }
+        }
+        page
     }
 
     fn show_clock(&self, ui: &mut Ui) {
@@ -554,8 +594,10 @@ fn show_about(ui: &mut Ui, logo: &egui::TextureHandle) {
         ui.add_space(6.0);
         ui.label("A tiny disposable PC. Close it and poof, it's gone.");
         ui.add_space(6.0);
-        ui.weak("This is not a virtual machine or a security sandbox. It never runs the files you keep in it, \
-             and closing it is normal deletion, not secure erasure.");
+        ui.weak(
+            "This is not a virtual machine or a security sandbox, \
+             and closing it is normal deletion, not secure erasure.",
+        );
         ui.add_space(6.0);
     });
 }
@@ -1285,5 +1327,72 @@ mod tests {
         d.choose(text, "Select all");
         d.frame(vec![Event::Copy]);
         assert_eq!(d.copied, "hola");
+    }
+
+    fn browser_windows(d: &Desk) -> usize {
+        let is_browser = |w: &&Window| matches!(w.content, Content::Browser);
+        d.app.windows.iter().filter(is_browser).count()
+    }
+
+    #[test]
+    fn there_is_one_browser_window_and_it_says_how_long_data_is_kept() {
+        let mut d = desk();
+        let icon = d.find("Browser");
+        d.double_click(icon);
+        assert!(d.sees("Cookies and history are kept until you close PoofPC."));
+        assert!(d.sees("It is not anonymous: websites still see your IP address."));
+        assert!(d.sees("Clear browsing data"));
+        d.app.open_terminal();
+        d.frame(vec![]);
+        d.double_click(icon);
+        assert_eq!(browser_windows(&d), 1);
+    }
+
+    /// Needs Node and pnpm, like the feature.
+    #[test]
+    fn a_server_opens_once_and_can_be_opened_and_stopped_from_the_taskbar() {
+        let mut d = desk();
+        let project = d.root.join("web");
+        std::fs::create_dir(&project).unwrap();
+        let package = r#"{"name": "web", "scripts": {"dev": "node server.js"}}"#;
+        std::fs::write(project.join("package.json"), package).unwrap();
+        let server = "const s = require('http').createServer().listen(0, '127.0.0.1', () =>
+            console.log(`http://localhost:${s.address().port}/`));";
+        std::fs::write(project.join("server.js"), server).unwrap();
+        d.app.open_terminal();
+        d.frame(vec![]);
+        d.command("cd web");
+        assert_eq!(browser_windows(&d), 0);
+
+        d.typed("pnpm dev");
+        d.key(Key::Enter, Modifiers::NONE);
+        let button = d.find("• localhost:");
+        d.wait("the browser", |d| browser_windows(d) == 1);
+        d.find("Starting…");
+
+        // Closing the browser keeps the server, and Open brings the page back.
+        d.app
+            .windows
+            .retain(|w| !matches!(w.content, Content::Browser));
+        d.app.browser.leave();
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(50));
+            d.frame(vec![]);
+        }
+        assert_eq!(browser_windows(&d), 0, "it opens by itself only once");
+        d.click(button);
+        d.frame(vec![]);
+        let open = d.find("Open");
+        d.click(open);
+        d.frame(vec![]);
+        assert_eq!(browser_windows(&d), 1);
+        d.find("Starting…");
+
+        d.click(button);
+        d.frame(vec![]);
+        let stop = d.find("Stop");
+        d.click(stop);
+        d.wait("the end of the server", |d| !d.sees("• localhost:"));
+        assert!(!d.terminal().is_busy());
     }
 }

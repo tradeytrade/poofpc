@@ -5,6 +5,7 @@ use crate::fsops::{self, Delete, Entry, FsError, SortBy};
 use crate::git;
 use crate::job::Job;
 use crate::messages::io_error;
+use crate::pnpm;
 use crate::vpath::VPath;
 use crate::{clock, vpath};
 use std::net::Ipv4Addr;
@@ -26,6 +27,8 @@ pub enum Event {
     Clear,
     Folder(VPath),
     Progress(git::Progress),
+    /// A script of the user has a page ready at this address.
+    Server(String),
     Exit,
 }
 
@@ -59,6 +62,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("tree", "Show folders as a tree"),
     ("ipconfig", "Show the simulated network address"),
     ("git", "clone, status, log, diff, branch, checkout, pull"),
+    ("pnpm", "install, start, dev, build, test, run <script>"),
     ("exit", "Close this terminal"),
 ];
 
@@ -155,6 +159,7 @@ impl Shell<'_> {
             "tree" => self.tree(&args),
             "ipconfig" => self.ipconfig(),
             "git" => self.git(&args),
+            "pnpm" => self.pnpm(&args),
             "exit" => {
                 (self.emit)(Event::Exit);
                 Ok(())
@@ -374,6 +379,26 @@ impl Shell<'_> {
             Err(git::RunError::Fs(e)) => Err(e.to_string()),
             Err(git::RunError::Io(e)) => Err(io_error(&e)),
         }
+    }
+
+    fn pnpm(&mut self, args: &[String]) -> Outcome {
+        let args = pnpm::filter(args).map_err(|e| e.to_string())?;
+        let emit = &mut *self.emit;
+        let result = pnpm::run(
+            &self.machine.root,
+            &self.cwd,
+            &args,
+            self.machine.git.as_deref(),
+            self.job,
+            &mut |o| {
+                emit(match o {
+                    pnpm::Output::Line(l) => Event::Line(Style::Normal, l),
+                    pnpm::Output::ErrorLine(l) => Event::Line(Style::Dim, l),
+                    pnpm::Output::Server(address) => Event::Server(address),
+                });
+            },
+        );
+        result.map_err(|e| e.to_string())
     }
 }
 
