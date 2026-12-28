@@ -1,5 +1,6 @@
 //! Child processes, contained in a Windows Job Object so none can outlive the app.
 
+use std::collections::HashMap;
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -7,8 +8,15 @@ use std::os::windows::process::{ChildExt, CommandExt};
 use std::process::{Child, Command};
 use std::ptr::null;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::System::JobObjects::*;
-use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED, ResumeThread};
+use windows_sys::Win32::System::Threading::{
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, ResumeThread, TerminateProcess, WaitForSingleObject,
+};
 
 /// One piece of background work: the child processes it starts and its cancel flag.
 pub struct Job {
@@ -82,6 +90,10 @@ impl Job {
     /// Kills every process in the job. Termination is asynchronous: wait on the `Child` if needed.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        let mut ending = ENDING.lock().unwrap();
+        ending.retain(|_, process| !has_ended(process));
+        let processes = self.others(&ending);
+        ending.extend(processes);
         // SAFETY: the job handle is valid.
         unsafe { TerminateJobObject(self.handle.as_raw_handle(), 1) };
     }
@@ -91,11 +103,281 @@ impl Job {
     }
 }
 
+/// This process and everything it starts from then on. It must never be dropped: closing a job ends
+/// its processes, and this one is in it. Windows closes it when the app ends, even after a crash.
+static FAMILY: OnceLock<Job> = OnceLock::new();
+
+/// Processes that `end_family` could not find: those of cancelled jobs, which leave their job a
+/// little before they have really ended, and those that never were in the family.
+static ENDING: LazyLock<Mutex<HashMap<u32, OwnedHandle>>> = LazyLock::new(Mutex::default);
+
+fn has_ended(process: &OwnedHandle) -> bool {
+    // SAFETY: the handle is valid and may be waited on.
+    unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+}
+
+/// Ties every process started from now on to the life of this one, however it is started.
+pub fn found_family() -> io::Result<()> {
+    if FAMILY.get().is_some() {
+        return Ok(());
+    }
+    let job = Job::new()?;
+    // SAFETY: both handles are valid; the current process needs no real handle.
+    check(unsafe { AssignProcessToJobObject(job.handle.as_raw_handle(), GetCurrentProcess()) })?;
+    // Only one thread calls this. A second job must be leaked, not dropped.
+    if let Err(job) = FAMILY.set(job) {
+        std::mem::forget(job);
+    }
+    Ok(())
+}
+
+/// Whether the process belongs to the family.
+pub fn is_family(id: u32) -> bool {
+    FAMILY.get().is_some_and(|family| family.contains(id))
+}
+
+/// Makes `end_family` also take care of a process of the browser that is not in the family. The
+/// browser itself must have just reported `id`, so that it cannot belong to a stranger.
+pub fn expect_end(id: u32) {
+    if let Some(process) = open_process(id).filter(is_browser) {
+        ENDING.lock().unwrap().insert(id, process);
+    }
+}
+
+/// Whether all cancelled and expected processes have ended.
+pub fn all_ended() -> bool {
+    let mut ending = ENDING.lock().unwrap();
+    ending.retain(|_, process| !has_ended(process));
+    ending.is_empty()
+}
+
+fn is_browser(process: &OwnedHandle) -> bool {
+    let mut path = [0u16; 1024];
+    let mut length = path.len() as u32;
+    // SAFETY: the handle is valid, and the pointer and length describe `path`.
+    let found = check(unsafe {
+        QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut length)
+    });
+    let path = String::from_utf16_lossy(&path[..length as usize]).to_lowercase();
+    found.is_ok() && path.ends_with(r"\msedgewebview2.exe")
+}
+
+fn open_process(id: u32) -> Option<OwnedHandle> {
+    let access = PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
+    // SAFETY: a null result is handled; otherwise nothing else owns the handle.
+    unsafe {
+        let raw = OpenProcess(access, 0, id);
+        (!raw.is_null()).then(|| OwnedHandle::from_raw_handle(raw))
+    }
+}
+
+/// Waits until the rest of the family and all cancelled and expected processes have exited, and
+/// ends whatever is left after `patience`. Returns whether all of it is gone.
+pub fn end_family(patience: Duration) -> bool {
+    let start = Instant::now();
+    let mut known = std::mem::take(&mut *ENDING.lock().unwrap());
+    loop {
+        if let Some(family) = FAMILY.get() {
+            let processes = family.others(&known);
+            known.extend(processes);
+        }
+        known.retain(|_, process| !has_ended(process));
+        if known.is_empty() {
+            return true;
+        }
+        if start.elapsed() > patience + Duration::from_secs(5) {
+            return false;
+        }
+        if start.elapsed() > patience {
+            for process in known.values() {
+                // SAFETY: the handle is valid and allows this. Failure means it is already ending.
+                unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+impl Job {
+    /// Opens the processes in the job, except this one and those already `known`.
+    fn others(&self, known: &HashMap<u32, OwnedHandle>) -> Vec<(u32, OwnedHandle)> {
+        #[repr(C)]
+        struct List {
+            assigned: u32,
+            listed: u32,
+            ids: [usize; 1024],
+        }
+        // SAFETY: an all-zero value is valid for this plain struct.
+        let mut list: List = unsafe { zeroed() };
+        // SAFETY: the pointer and size describe `list`, which has the documented layout. If it were
+        // too small, it would hold as many ids as fit.
+        unsafe {
+            QueryInformationJobObject(
+                self.handle.as_raw_handle(),
+                JobObjectBasicProcessIdList,
+                (&raw mut list).cast(),
+                size_of::<List>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        let ids = list.ids.iter().take(list.listed as usize);
+        ids.map(|id| *id as u32)
+            .filter(|id| *id != std::process::id() && !known.contains_key(id))
+            .filter_map(|id| Some((id, self.open_member(id)?)))
+            .collect()
+    }
+
+    pub fn contains(&self, id: u32) -> bool {
+        self.open_member(id).is_some()
+    }
+
+    /// Nothing if the process has ended, even if its id already belongs to a stranger.
+    fn open_member(&self, id: u32) -> Option<OwnedHandle> {
+        let process = open_process(id)?;
+        let mut member = 0;
+        // SAFETY: both handles are valid and `member` outlives the call.
+        let asked = check(unsafe {
+            IsProcessInJob(
+                process.as_raw_handle(),
+                self.handle.as_raw_handle(),
+                &mut member,
+            )
+        });
+        (asked.is_ok() && member != 0).then_some(process)
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
     use std::process::Stdio;
-    use std::time::{Duration, Instant};
+
+    /// The ids of the other processes in the family.
+    pub fn family_ids() -> Vec<u32> {
+        let others = FAMILY.get().map(|f| f.others(&HashMap::new()));
+        others
+            .unwrap_or_default()
+            .into_iter()
+            .map(|o| o.0)
+            .collect()
+    }
+
+    /// The ids of the processes that are expected to end.
+    pub fn ending_ids() -> Vec<u32> {
+        ENDING.lock().unwrap().keys().copied().collect()
+    }
+
+    /// Whether new processes start outside the family, as when Windows Explorer starts them.
+    pub fn let_out(out: bool) {
+        found_family().unwrap();
+        // SAFETY: an all-zero value is valid for this plain C struct.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if out {
+            info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+        }
+        // SAFETY: the job handle is valid, and the pointer and size describe `info`.
+        check(unsafe {
+            SetInformationJobObject(
+                FAMILY.get().unwrap().handle.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        })
+        .unwrap();
+    }
+
+    /// A handle that only allows waiting for the process.
+    pub fn watch(id: u32) -> OwnedHandle {
+        // SAFETY: the result is checked and nothing else owns it.
+        unsafe {
+            let raw = OpenProcess(PROCESS_SYNCHRONIZE, 0, id);
+            assert!(!raw.is_null(), "process {id} is not running");
+            OwnedHandle::from_raw_handle(raw)
+        }
+    }
+
+    pub fn ends_within(process: &OwnedHandle, time: Duration) -> bool {
+        // SAFETY: the handle is valid and may be waited on.
+        unsafe { WaitForSingleObject(process.as_raw_handle(), time.as_millis() as u32) == 0 }
+    }
+
+    /// Not a test by itself: a process that founds a family with one child, started the plain way.
+    #[test]
+    fn helper_family() {
+        let Some(task) = std::env::var_os("POOFPC_TEST_FAMILY") else {
+            return;
+        };
+        assert!(end_family(Duration::ZERO), "there is no family yet");
+        found_family().unwrap();
+        found_family().unwrap();
+        if task == "cancel" {
+            for _ in 0..200 {
+                let job = Job::new().unwrap();
+                let mut child = job.spawn(&mut sleeper()).unwrap();
+                job.cancel();
+                assert!(end_family(Duration::from_secs(5)));
+                assert!(child.try_wait().unwrap().is_some(), "still ending");
+            }
+            println!("ENDED");
+            return;
+        }
+        let mut child = sleeper().spawn().unwrap();
+        assert_eq!(family_ids(), [child.id()]);
+        println!("\nCHILD {}", child.id());
+        if task == "end" {
+            let start = Instant::now();
+            assert!(end_family(Duration::from_millis(200)));
+            assert!(start.elapsed() >= Duration::from_millis(200), "no patience");
+            assert!(child.try_wait().unwrap().is_some());
+            assert!(family_ids().is_empty());
+            println!("ENDED");
+        }
+        child.wait().unwrap();
+    }
+
+    fn family(task: &str) -> (Child, impl Iterator<Item = String>) {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "job::tests::helper_family", "--nocapture"])
+            .env("POOFPC_TEST_FAMILY", task)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        (child, lines.map_while(Result::ok))
+    }
+
+    fn child_id(lines: &mut impl Iterator<Item = String>) -> u32 {
+        let id = lines.find_map(|l| l.strip_prefix("CHILD ").map(|id| id.parse().unwrap()));
+        id.expect("the helper should start a child")
+    }
+
+    #[test]
+    fn a_killed_process_takes_its_whole_family_with_it() {
+        let (mut parent, mut lines) = family("wait");
+        let child = watch(child_id(&mut lines));
+        assert!(!ends_within(&child, Duration::from_millis(100)));
+        parent.kill().unwrap();
+        parent.wait().unwrap();
+        assert!(ends_within(&child, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn ending_the_family_spares_the_process_itself() {
+        let (mut parent, mut lines) = family("end");
+        child_id(&mut lines);
+        assert!(lines.any(|l| l == "ENDED"));
+        assert!(parent.wait().unwrap().success());
+    }
+
+    #[test]
+    fn processes_of_a_cancelled_job_are_waited_for_until_they_have_ended() {
+        let (mut parent, mut lines) = family("cancel");
+        assert!(lines.any(|l| l == "ENDED"));
+        assert!(parent.wait().unwrap().success());
+    }
 
     /// Not a test by itself: a child process that just stays alive.
     #[test]

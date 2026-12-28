@@ -1,13 +1,11 @@
 //! What every editable text field shares: safe pasting and a right-click menu.
 
-use crate::lang::Lang;
 use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::{Button, Context, Event, Id, Response, TextEdit, Ui, ViewportCommand};
 
 /// Shows a one-line text field. `add` finishes its look and places it.
 pub fn show(
     ui: &mut Ui,
-    lang: Lang,
     id: Id,
     text: &mut String,
     add: impl FnOnce(&mut Ui, TextEdit) -> Response,
@@ -44,12 +42,12 @@ pub fn show(
     }
     response.context_menu(|ui| {
         let selected = selected_text(&ctx, id, text);
-        let copy = Button::new(lang.t("Copy", "Copiar"));
+        let copy = Button::new("Copy");
         if ui.add_enabled(!selected.is_empty(), copy).clicked() {
             ctx.copy_text(selected);
             ui.close();
         }
-        if ui.button(lang.t("Paste", "Pegar")).clicked() {
+        if ui.button("Paste").clicked() {
             request_paste(&ctx);
             ui.close();
         }

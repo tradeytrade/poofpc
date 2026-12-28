@@ -2,15 +2,51 @@
 
 ## What to expect
 
-PoofPC is **not** a sandbox, and it does not isolate programs. It never runs files from a session, but it does not
-protect you from them either. Closing it is normal deletion, not secure erasure.
+PoofPC is **not** a sandbox, and it does not isolate programs. Closing it is normal deletion, not secure erasure.
+
+### What pnpm can do
+
+`pnpm install`, `start`, `dev`, `build`, `test` and `run <script>` run the code of the project and of its dependencies on
+your real PC, as you. That code can read, change and send any file you can, use the network and leave files or programs
+outside the session. Only use projects you trust.
+
+PoofPC limits accidents, not malicious code:
+
+- pnpm runs only when you type a command. A clone, a page or a download never starts it.
+- It uses your installed Node and pnpm, and never installs them. pnpm is told not to download other versions of itself or
+  of Node.
+- pnpm is started directly, not through `pnpm.cmd`, and arguments with symbols that a shell could interpret are refused.
+  pnpm itself runs the scripts of a project with `cmd.exe`.
+- The environment is built from nothing. It has no tokens or settings of yours, and a proxy address is left out if it
+  contains a password. The home folder, the temporary folder and pnpm's store, cache and state point into the session.
+  Your `.npmrc` is not read.
+- pnpm looks for a workspace in the folders above a project. PoofPC sets the top folder, so that it never finds one outside
+  the session.
+- pnpm 10 and newer block the install scripts of dependencies unless the project allows them. pnpm 9 runs them.
+- All processes belong to a Windows Job Object, so they end with the command and with PoofPC, even if it crashes. A
+  malicious program could still ask another part of Windows to start something for it.
+- A page opens by itself only if its address is `localhost`, `127.0.0.1` or `[::1]` and only processes of that command
+  listen on its port. While a server runs, other programs on your PC can reach it, and other devices too if the project
+  listens on the network.
+
+### What the browser does
+
+- Its data lives inside the session and is deleted with it. It never uses your Edge profile.
+- It is not anonymous. Websites see your real IP address.
+- It uses Microsoft Edge WebView2, which Microsoft updates. Settings that an administrator applies to Edge or WebView2 on
+  the PC can also apply here and change how it behaves.
+- It opens only `http` and `https`. It denies permissions, and never opens or runs a download.
+
+## What to report
 
 These would be security problems, and reports are welcome:
 
-- PoofPC deletes, changes or reads something outside its own session.
+- PoofPC itself deletes, changes or reads something outside its own session.
 - PoofPC deletes a session that another running copy is using.
-- A cloned repository, or a file in a session, makes PoofPC or Git run a program.
-- The Git allowlist can be bypassed.
+- Anything makes PoofPC or Git run a program without a `pnpm` command that you typed.
+- The allowlists for Git or pnpm can be bypassed, or a script receives one of your environment variables.
+- A process started by PoofPC keeps running after it ends, without trying to escape on purpose.
+- A page can read files, or make the browser open something other than `http` and `https`.
 
 ## Reporting
 

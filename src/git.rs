@@ -296,7 +296,7 @@ fn command(git: &Path, root: &Path, folder: &Path) -> Command {
 }
 
 /// Git does not understand the `\\?\` prefix.
-fn plain(path: &Path) -> OsString {
+pub fn plain(path: &Path) -> OsString {
     let text = path.to_string_lossy();
     match text.strip_prefix(r"\\?\") {
         Some(rest) => rest.into(),
@@ -404,7 +404,7 @@ fn execute(
 }
 
 /// Splits on `\n` and `\r`. Git ends progress updates with `\r`, reported here as unfinished lines.
-fn for_each_line(stream: Option<impl Read>, mut each: impl FnMut(String, bool)) {
+pub fn for_each_line(stream: Option<impl Read>, mut each: impl FnMut(String, bool)) {
     let Some(stream) = stream else { return };
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
@@ -444,7 +444,7 @@ fn parse_progress(line: &str) -> Option<Progress> {
 }
 
 /// Git prints absolute paths in some messages. The user only knows them as `C:\...`.
-fn hide_real_path(line: &str, root: &Path) -> String {
+pub fn hide_real_path(line: &str, root: &Path) -> String {
     let real = plain(root).to_string_lossy().into_owned();
     line.replace(&real, "C:")
         .replace(&real.replace('\\', "/"), "C:")

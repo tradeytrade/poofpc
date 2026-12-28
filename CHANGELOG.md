@@ -2,6 +2,34 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
+## [0.2.0] - 2026-12-28
+
+### Added
+
+- Web projects: `pnpm install`, `start`, `dev`, `build`, `test` and `run <script>`, with your installed Node and pnpm. Output
+  is live, and Ctrl+C stops everything the command started. Project code runs on your real PC:
+  [read this first](README.md#how-pnpm-runs).
+- When a local server of the project is ready, its page opens once in the browser. The taskbar shows running servers with
+  Open and Stop.
+- A disposable browser, based on Microsoft Edge WebView2, with downloads to `C:\Downloads` and a button to clear its data.
+  It is not anonymous.
+- Closing PoofPC, or starting it after a crash, also deletes the browser data.
+
+### Changed
+
+- English is now the only language. Accents and every other letter still work in everything you type.
+- Desktop icons use a second column when the window is low.
+
+### Fixed
+
+- Part of a session could stay on the disk forever if a program created a folder link that nobody may list, as Windows does
+  with `Content.IE5`. If the normal deletion fails, PoofPC now removes the folder links inside the session, never their
+  targets, and tries again. The same goes for a folder that you delete in the terminal or the explorer.
+
+### Good to know
+
+- Version 0.1.0 does not clean up sessions left behind by 0.2.0 after a crash. Start 0.2.0 or later to delete them.
+
 ## [0.1.0] - 2026-12-27
 
 First release.
@@ -24,4 +52,5 @@ First release.
 - Right-clicking the empty part of the terminal did nothing.
 - Ctrl+C in the text viewer emptied the clipboard when nothing was selected.
 
+[0.2.0]: https://github.com/tradeytrade/poofpc/releases/tag/v0.2.0
 [0.1.0]: https://github.com/tradeytrade/poofpc/releases/tag/v0.1.0

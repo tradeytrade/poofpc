@@ -4,7 +4,8 @@ Thanks for your interest! Small, focused pull requests are the easiest to review
 
 ## Setup
 
-You need Windows 10 or 11, stable Rust with the MSVC toolchain, and [Git for Windows](https://git-scm.com).
+You need Windows 10 or 11 with WebView2, stable Rust with the MSVC toolchain, [Git for Windows](https://git-scm.com),
+[Node.js](https://nodejs.org) and pnpm (`npm install --global pnpm`).
 
 ```powershell
 cargo run
@@ -23,20 +24,23 @@ cargo test network -- --ignored
 ## Ground rules
 
 - Prefer the simplest solution, with few dependencies. No admin rights and no telemetry.
-- Changes to deletion, path checks or the Git allowlist need tests that fail without the change. Tests only touch
+- Changes to deletion, path checks or the Git and pnpm allowlists need tests that fail without the change. Tests only touch
   folders they created themselves.
 - Every path a user can influence goes through `src/vpath.rs`, right before it is used. There is no second resolver.
 - Sessions are only deleted by `src/session.rs`, after all its checks. Its lock check is never skipped.
-- Commands are written in Rust. Never call `cmd.exe` or PowerShell, and only run Git through `src/git.rs`.
-- Never claim or imply that PoofPC is a sandbox, and never run files from a session.
+- Commands are written in Rust. Never call `cmd.exe` or PowerShell. Git only runs through `src/git.rs`, and Node and
+  pnpm through `src/pnpm.rs`.
+- Never claim or imply that PoofPC is a sandbox. Only a `pnpm` command typed by the user may run files from a session.
+- Every process belongs to a Job Object, so that nothing outlives the app.
 - Keep file, Git and deletion work off the UI thread.
-- Add visible text in both English and Spanish.
+- Everything is in English: visible text, code, comments, documentation, commits and release notes. Text that people
+  type, file names, paths and the clipboard keep full support for accents and every other letter.
 
 ## Developer tools
 
 These are compiled only with the `dev` feature and are not part of a release:
 
 ```powershell
-cargo run --release --features dev -- --screenshots shots        # add --es for Spanish
+cargo run --release --features dev -- --screenshots shots
 cargo run --release --features dev -- --measure report.txt
 ```

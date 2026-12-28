@@ -1,6 +1,5 @@
 //! Read-only monospaced text with selection. Only the visible rows are laid out and painted.
 
-use crate::lang::Lang;
 use crate::shell::Style;
 use crate::theme;
 use eframe::egui::{self, Align2, CursorIcon, FontId, Rect, Sense, Ui, pos2, vec2};
@@ -167,13 +166,7 @@ impl TextView {
     }
 
     /// Shows the text, with `footer` right below its last line. `menu` adds to the right-click menu.
-    pub fn show(
-        &mut self,
-        ui: &mut Ui,
-        lang: Lang,
-        menu: impl FnOnce(&mut Ui),
-        footer: impl FnOnce(&mut Ui),
-    ) {
+    pub fn show(&mut self, ui: &mut Ui, menu: impl FnOnce(&mut Ui), footer: impl FnOnce(&mut Ui)) {
         let font = FontId::monospace(theme::MONO_SIZE);
         let (char_width, row_height) =
             ui.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font) + 2.0));
@@ -236,16 +229,13 @@ impl TextView {
                     }
                 }
                 response.context_menu(|ui| {
-                    let copy = egui::Button::new(lang.t("Copy", "Copiar"));
+                    let copy = egui::Button::new("Copy");
                     if ui.add_enabled(self.has_selection(), copy).clicked() {
                         ui.ctx().copy_text(self.selected_text());
                         ui.close();
                     }
                     menu(ui);
-                    if ui
-                        .button(lang.t("Select all", "Seleccionar todo"))
-                        .clicked()
-                    {
+                    if ui.button("Select all").clicked() {
                         self.select_all();
                         ui.close();
                     }

@@ -96,6 +96,7 @@ pub enum Icon {
     File,
     Link,
     Clone,
+    Browser,
     About,
 }
 
@@ -153,6 +154,16 @@ pub fn icon(painter: &Painter, square: Rect, icon: Icon) {
                 painter.circle_filled(p, 0.05 * s, NIGHT);
             }
         }
+        Icon::Browser => {
+            let planet = at(0.5, 0.5);
+            painter.circle_filled(planet, 0.38 * s, NIGHT);
+            let line = pen(0.045, DIM);
+            painter.line_segment([at(0.12, 0.5), at(0.88, 0.5)], line);
+            painter.line_segment([at(0.5, 0.12), at(0.5, 0.88)], line);
+            let middle = vec2(0.17 * s, 0.38 * s);
+            painter.add(egui::epaint::EllipseShape::stroke(planet, middle, line));
+            painter.circle_stroke(planet, 0.38 * s, pen(0.06, MINT));
+        }
         Icon::About => {
             painter.circle_stroke(at(0.5, 0.5), 0.38 * s, pen(0.06, MINT));
             painter.circle_filled(at(0.5, 0.31), 0.055 * s, TEXT);
@@ -204,8 +215,11 @@ pub fn wallpaper(painter: &Painter, rect: Rect) {
 #[derive(Clone, Copy)]
 pub enum Glyph {
     Left,
+    Right,
     Up,
     Refresh,
+    Stop,
+    Home,
 }
 
 /// A button with a drawn symbol, so that it does not depend on any font.
@@ -223,13 +237,18 @@ pub fn glyph_button(ui: &mut Ui, enabled: bool, glyph: Glyph, name: &str) -> Res
     let pen = Stroke::new(1.6, if enabled { TEXT } else { LINE });
     let c = rect.center();
     match glyph {
-        Glyph::Left => {
+        Glyph::Left | Glyph::Right => {
+            let tip = if matches!(glyph, Glyph::Left) {
+                -5.5
+            } else {
+                5.5
+            };
             ui.painter()
                 .line_segment([c - vec2(5.5, 0.0), c + vec2(5.5, 0.0)], pen);
             let head = vec![
-                c + vec2(-1.0, -4.5),
-                c - vec2(5.5, 0.0),
-                c + vec2(-1.0, 4.5),
+                c + vec2(tip * 0.2, -4.5),
+                c + vec2(tip, 0.0),
+                c + vec2(tip * 0.2, 4.5),
             ];
             ui.painter().add(Shape::line(head, pen));
         }
@@ -242,6 +261,26 @@ pub fn glyph_button(ui: &mut Ui, enabled: bool, glyph: Glyph, name: &str) -> Res
                 c + vec2(4.5, -1.0),
             ];
             ui.painter().add(Shape::line(head, pen));
+        }
+        Glyph::Stop => {
+            for side in [1.0, -1.0] {
+                let corner = vec2(4.5, 4.5 * side);
+                ui.painter().line_segment([c - corner, c + corner], pen);
+            }
+        }
+        Glyph::Home => {
+            let points = [
+                (-6.0, 0.0),
+                (0.0, -5.5),
+                (6.0, 0.0),
+                (4.0, 0.0),
+                (4.0, 5.5),
+                (-4.0, 5.5),
+                (-4.0, 0.0),
+                (-6.0, 0.0),
+            ];
+            let house = points.map(|(x, y)| c + vec2(x, y)).to_vec();
+            ui.painter().add(Shape::line(house, pen));
         }
         Glyph::Refresh => {
             let point = |degrees: i32| c + Vec2::angled((degrees as f32).to_radians()) * 5.5;
@@ -257,7 +296,7 @@ pub fn glyph_button(ui: &mut Ui, enabled: bool, glyph: Glyph, name: &str) -> Res
                 .add(Shape::convex_polygon(head, pen.color, Stroke::NONE));
         }
     }
-    response.on_hover_text(name)
+    response
 }
 
 /// The small triangle next to the column that a list is sorted by.

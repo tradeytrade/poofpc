@@ -4,7 +4,8 @@ use crate::command_line::{self, CommandLine};
 use crate::fsops::{self, Delete, Entry, FsError, SortBy};
 use crate::git;
 use crate::job::Job;
-use crate::lang::Lang;
+use crate::messages::io_error;
+use crate::pnpm;
 use crate::vpath::VPath;
 use crate::{clock, vpath};
 use std::net::Ipv4Addr;
@@ -26,6 +27,8 @@ pub enum Event {
     Clear,
     Folder(VPath),
     Progress(git::Progress),
+    /// A script of the user has a page ready at this address.
+    Server(String),
     Exit,
 }
 
@@ -43,68 +46,28 @@ pub fn random_address() -> Ipv4Addr {
     Ipv4Addr::new(192, 168, a, b.clamp(2, 254))
 }
 
-const COMMANDS: &[(&str, &str, &str)] = &[
-    ("help", "Show this list", "Muestra esta lista"),
-    (
-        "dir",
-        "List a folder (also: ls)",
-        "Lista una carpeta (también: ls)",
-    ),
-    ("cd", "Change folder", "Cambia de carpeta"),
-    ("mkdir", "Create a folder", "Crea una carpeta"),
-    (
-        "rmdir",
-        "Delete a folder; /s includes its contents",
-        "Borra una carpeta; /s incluye su contenido",
-    ),
-    (
-        "type",
-        "Show a text file (also: cat)",
-        "Muestra un archivo de texto (también: cat)",
-    ),
-    (
-        "echo",
-        "Print text; > writes and >> appends to a file",
-        "Escribe texto; > lo guarda y >> lo añade a un archivo",
-    ),
-    (
-        "copy",
-        "Copy a file or folder",
-        "Copia un archivo o carpeta",
-    ),
-    (
-        "move",
-        "Move a file or folder",
-        "Mueve un archivo o carpeta",
-    ),
-    (
-        "ren",
-        "Rename a file or folder",
-        "Cambia el nombre de un archivo o carpeta",
-    ),
-    ("del", "Delete files", "Borra archivos"),
-    ("cls", "Clear the screen", "Limpia la pantalla"),
-    (
-        "tree",
-        "Show folders as a tree",
-        "Muestra las carpetas en árbol",
-    ),
-    (
-        "ipconfig",
-        "Show the simulated network address",
-        "Muestra la dirección de red simulada",
-    ),
-    (
-        "git",
-        "clone, status, log, diff, branch, checkout, pull",
-        "clone, status, log, diff, branch, checkout, pull",
-    ),
-    ("exit", "Close this terminal", "Cierra este terminal"),
+const COMMANDS: &[(&str, &str)] = &[
+    ("help", "Show this list"),
+    ("dir", "List a folder (also: ls)"),
+    ("cd", "Change folder"),
+    ("mkdir", "Create a folder"),
+    ("rmdir", "Delete a folder; /s includes its contents"),
+    ("type", "Show a text file (also: cat)"),
+    ("echo", "Print text; > writes and >> appends to a file"),
+    ("copy", "Copy a file or folder"),
+    ("move", "Move a file or folder"),
+    ("ren", "Rename a file or folder"),
+    ("del", "Delete files"),
+    ("cls", "Clear the screen"),
+    ("tree", "Show folders as a tree"),
+    ("ipconfig", "Show the simulated network address"),
+    ("git", "clone, status, log, diff, branch, checkout, pull"),
+    ("pnpm", "install, start, dev, build, test, run <script>"),
+    ("exit", "Close this terminal"),
 ];
 
 pub struct Shell<'a> {
     pub machine: &'a Machine,
-    pub lang: Lang,
     pub job: &'a Job,
     pub cwd: VPath,
     pub emit: &'a mut dyn FnMut(Event),
@@ -117,7 +80,7 @@ impl Shell<'_> {
         let result = match command_line::parse(line) {
             Ok(None) => Ok(()),
             Ok(Some(command)) => self.dispatch(command),
-            Err(e) => Err(self.lang.parse_error(&e)),
+            Err(e) => Err(e.to_string()),
         };
         if let Err(message) = result {
             self.line(Style::Error, message);
@@ -140,10 +103,7 @@ impl Shell<'_> {
             redirect,
         } = command;
         if redirect.is_some() && name != "echo" {
-            return Err(self.say(
-                "Only echo can write to a file with >.",
-                "Solo echo puede escribir en un archivo con >.",
-            ));
+            return Err("Only echo can write to a file with >.".to_owned());
         }
         match name.as_str() {
             "help" => self.help(),
@@ -185,11 +145,11 @@ impl Shell<'_> {
             "move" | "mv" => self.transfer(&args, |s, from, to| fsops::rename(s.root(), from, to)),
             "ren" | "rename" => {
                 let [from, name] = args.as_slice() else {
-                    return Err(self.usage("ren <old> <new>", "ren <antiguo> <nuevo>"));
+                    return Err("Usage: ren <old> <new>".to_owned());
                 };
                 let from = self.path(from)?;
                 let folder = from.parent().unwrap_or_default();
-                let to = folder.child(name).map_err(|e| self.lang.path_error(&e))?;
+                let to = folder.child(name).map_err(|e| e.to_string())?;
                 self.done(fsops::rename(self.root(), &from, &to))
             }
             "cls" | "clear" => {
@@ -199,16 +159,13 @@ impl Shell<'_> {
             "tree" => self.tree(&args),
             "ipconfig" => self.ipconfig(),
             "git" => self.git(&args),
+            "pnpm" => self.pnpm(&args),
             "exit" => {
                 (self.emit)(Event::Exit);
                 Ok(())
             }
             _ => Err(format!(
-                "{name}: {}",
-                self.say(
-                    "unknown command. Type help to see the list.",
-                    "comando desconocido. Escribe help para ver la lista."
-                )
+                "{name}: unknown command. Type help to see the list."
             )),
         }
     }
@@ -217,25 +174,17 @@ impl Shell<'_> {
         &self.machine.root
     }
 
-    fn say(&self, en: &str, es: &str) -> String {
-        self.lang.t(en, es).to_owned()
-    }
-
-    fn usage(&self, en: &str, es: &str) -> String {
-        format!("{}: {}", self.lang.t("Usage", "Uso"), self.lang.t(en, es))
-    }
-
     fn line(&mut self, style: Style, text: impl Into<String>) {
         (self.emit)(Event::Line(style, text.into()));
     }
 
     fn path(&self, input: &str) -> Result<VPath, String> {
         let path = self.cwd.join(input);
-        path.map_err(|e| format!("{input}: {}", self.lang.path_error(&e)))
+        path.map_err(|e| format!("{input}: {e}"))
     }
 
     fn done<T>(&self, result: Result<T, FsError>) -> Result<T, String> {
-        result.map_err(|e| self.lang.fs_error(&e))
+        result.map_err(|e| e.to_string())
     }
 
     fn each(
@@ -244,11 +193,11 @@ impl Shell<'_> {
         action: impl Fn(&Self, &VPath) -> Result<(), FsError>,
     ) -> Outcome {
         if args.is_empty() {
-            return Err(self.say("Write at least one name.", "Escribe al menos un nombre."));
+            return Err("Write at least one name.".to_owned());
         }
         for arg in args {
             let path = self.path(arg)?;
-            action(self, &path).map_err(|e| format!("{arg}: {}", self.lang.fs_error(&e)))?;
+            action(self, &path).map_err(|e| format!("{arg}: {e}"))?;
         }
         Ok(())
     }
@@ -259,7 +208,7 @@ impl Shell<'_> {
         action: impl Fn(&Self, &VPath, &VPath) -> Result<(), FsError>,
     ) -> Outcome {
         let [from, to] = args else {
-            return Err(self.usage("copy|move <from> <to>", "copy|move <origen> <destino>"));
+            return Err("Usage: copy|move <from> <to>".to_owned());
         };
         let from = self.path(from)?;
         let mut to = self.path(to)?;
@@ -268,20 +217,17 @@ impl Shell<'_> {
             && !to.same_as(&from)
             && fsops::is_folder(self.root(), &to)
         {
-            to = to.child(name).map_err(|e| self.lang.path_error(&e))?;
+            to = to.child(name).map_err(|e| e.to_string())?;
         }
         self.done(action(self, &from, &to))
     }
 
     fn help(&mut self) -> Outcome {
-        for (name, en, es) in COMMANDS {
-            let text = format!("  {name:<10}{}", self.lang.t(en, es));
+        for (name, text) in COMMANDS {
+            let text = format!("  {name:<10}{text}");
             self.line(Style::Normal, text);
         }
-        let tip = self.say(
-            "Tab completes names, Up and Down recall commands, Ctrl+C cancels.",
-            "Tab completa nombres, Arriba y Abajo recuperan comandos, Ctrl+C cancela.",
-        );
+        let tip = "Tab completes names, Up and Down recall commands, Ctrl+C cancels.";
         self.line(Style::Dim, tip);
         Ok(())
     }
@@ -294,17 +240,15 @@ impl Shell<'_> {
         self.line(Style::Dim, path.to_string());
         for e in &entries {
             if self.job.is_cancelled() {
-                return Err(self.lang.fs_error(&FsError::Cancelled));
+                return Err(FsError::Cancelled.to_string());
             }
             self.line(Style::Normal, dir_line(e));
         }
         let folders = entries.iter().filter(|e| e.is_dir).count();
         let bytes: u64 = entries.iter().map(|e| e.size).sum();
         let summary = format!(
-            "{}: {}   {}: {folders}   {}",
-            self.lang.t("Files", "Archivos"),
+            "Files: {}   Folders: {folders}   {}",
             entries.len() - folders,
-            self.lang.t("Folders", "Carpetas"),
             size(bytes)
         );
         self.line(Style::Dim, summary);
@@ -318,14 +262,14 @@ impl Shell<'_> {
             return Ok(());
         };
         let path = self.path(target)?;
-        let real = vpath::resolve(self.root(), &path).map_err(|e| self.lang.path_error(&e))?;
+        let real = vpath::resolve(self.root(), &path).map_err(|e| e.to_string())?;
         if !real.is_dir() {
             let e = if real.exists() {
                 FsError::NotFolder
             } else {
                 FsError::NotFound
             };
-            return Err(format!("{target}: {}", self.lang.fs_error(&e)));
+            return Err(format!("{target}: {e}"));
         }
         self.cwd = path.clone();
         (self.emit)(Event::Folder(path));
@@ -334,7 +278,7 @@ impl Shell<'_> {
 
     fn show_text(&mut self, args: &[String]) -> Outcome {
         let [file] = args else {
-            return Err(self.usage("type <file>", "type <archivo>"));
+            return Err("Usage: type <file>".to_owned());
         };
         let path = self.path(file)?;
         let (text, longer) = self.done(fsops::read_text(self.root(), &path, TEXT_LIMIT))?;
@@ -342,10 +286,7 @@ impl Shell<'_> {
             self.line(Style::Normal, line);
         }
         if longer {
-            let note = self.say(
-                "Only the first 1 MB is shown.",
-                "Solo se muestra el primer MB.",
-            );
+            let note = "Only the first 1 MB is shown.";
             self.line(Style::Dim, note);
         }
         Ok(())
@@ -360,7 +301,7 @@ impl Shell<'_> {
 
     fn branch(&mut self, folder: &VPath, indent: &str) -> Outcome {
         if self.job.is_cancelled() {
-            return Err(self.lang.fs_error(&FsError::Cancelled));
+            return Err(FsError::Cancelled.to_string());
         }
         let mut entries = self.done(fsops::list(self.root(), folder))?;
         fsops::sort(&mut entries, SortBy::Name, false);
@@ -384,46 +325,28 @@ impl Shell<'_> {
     fn ipconfig(&mut self) -> Outcome {
         let ip = self.machine.address;
         let [a, b, c, _] = ip.octets();
-        let title = self.say(
-            "Ethernet adapter PoofPC (simulated)",
-            "Adaptador de Ethernet PoofPC (simulado)",
-        );
-        let note = self.say(
-            "These values are invented for this session. Your real network is not shown or changed.",
-            "Estos valores son inventados para esta sesión. Tu red real no se muestra ni se cambia.",
-        );
-        self.line(Style::Normal, title);
-        self.line(Style::Normal, format!("   IPv4 . . . . . . : {ip}"));
-        self.line(
-            Style::Normal,
-            format!(
-                "   {} : 255.255.255.0",
-                self.lang.t("Mask . . . . . .", "Máscara  . . . .")
-            ),
-        );
-        self.line(
-            Style::Normal,
-            format!(
-                "   {} : {a}.{b}.{c}.1",
-                self.lang.t("Gateway  . . . .", "Puerta de enlace")
-            ),
-        );
+        for line in [
+            "Ethernet adapter PoofPC (simulated)".to_owned(),
+            format!("   IPv4 . . . . . . : {ip}"),
+            "   Mask . . . . . . : 255.255.255.0".to_owned(),
+            format!("   Gateway  . . . . : {a}.{b}.{c}.1"),
+        ] {
+            self.line(Style::Normal, line);
+        }
+        let note = "These values are invented for this session. \
+                    Your real network is not shown or changed.";
         self.line(Style::Dim, note);
         Ok(())
     }
 
     fn git(&mut self, args: &[String]) -> Outcome {
-        let request = git::filter(args).map_err(|e| self.lang.git_refusal(&e))?;
+        let request = git::filter(args).map_err(|e| e.to_string())?;
         let Some(exe) = &self.machine.git else {
-            return Err(self.say(
-                "Git is not installed on this PC. Get it at https://git-scm.com",
-                "Git no está instalado en este PC. Descárgalo en https://git-scm.com",
-            ));
+            return Err(
+                "Git is not installed on this PC. Get it at https://git-scm.com".to_owned(),
+            );
         };
-        let low_disk = self.say(
-            "Warning: less than 2 GB of disk space left.",
-            "Aviso: quedan menos de 2 GB de espacio en disco.",
-        );
+        let low_disk = "Warning: less than 2 GB of disk space left.".to_owned();
         let emit = &mut *self.emit;
         let result = git::run(
             exe,
@@ -443,24 +366,39 @@ impl Shell<'_> {
         match result {
             Ok(()) => {
                 if matches!(request, git::Request::Clone(_)) {
-                    let text = self.say("Clone finished.", "Clonación terminada.");
+                    let text = "Clone finished.";
                     self.line(Style::Normal, text);
                 }
                 Ok(())
             }
-            Err(git::RunError::Failed) => {
-                Err(self.say("Git reported an error.", "Git ha informado de un error."))
-            }
+            Err(git::RunError::Failed) => Err("Git reported an error.".to_owned()),
             Err(git::RunError::Cancelled) => Err(match request {
-                git::Request::Clone(_) => self.say(
-                    "Cancelled. The partial clone was deleted.",
-                    "Cancelado. Se ha borrado la clonación parcial.",
-                ),
-                git::Request::Other(_) => self.lang.fs_error(&FsError::Cancelled),
+                git::Request::Clone(_) => "Cancelled. The partial clone was deleted.".to_owned(),
+                git::Request::Other(_) => FsError::Cancelled.to_string(),
             }),
-            Err(git::RunError::Fs(e)) => Err(self.lang.fs_error(&e)),
-            Err(git::RunError::Io(e)) => Err(e.to_string()),
+            Err(git::RunError::Fs(e)) => Err(e.to_string()),
+            Err(git::RunError::Io(e)) => Err(io_error(&e)),
         }
+    }
+
+    fn pnpm(&mut self, args: &[String]) -> Outcome {
+        let args = pnpm::filter(args).map_err(|e| e.to_string())?;
+        let emit = &mut *self.emit;
+        let result = pnpm::run(
+            &self.machine.root,
+            &self.cwd,
+            &args,
+            self.machine.git.as_deref(),
+            self.job,
+            &mut |o| {
+                emit(match o {
+                    pnpm::Output::Line(l) => Event::Line(Style::Normal, l),
+                    pnpm::Output::ErrorLine(l) => Event::Line(Style::Dim, l),
+                    pnpm::Output::Server(address) => Event::Server(address),
+                });
+            },
+        );
+        result.map_err(|e| e.to_string())
     }
 }
 
@@ -585,7 +523,6 @@ mod tests {
             let job = Job::new().unwrap();
             Shell {
                 machine: &self.machine,
-                lang: Lang::En,
                 job: &job,
                 cwd: self.cwd.clone(),
                 emit: &mut |e| match e {
@@ -700,7 +637,7 @@ mod tests {
     fn help_lists_every_command_and_every_command_exists() {
         let mut pc = pc();
         let help = pc.run("help");
-        for (name, ..) in COMMANDS {
+        for (name, _) in COMMANDS {
             assert!(help.contains(&format!("  {name} ")), "{name}");
             assert!(!pc.run(name).contains("unknown command"), "{name}");
         }

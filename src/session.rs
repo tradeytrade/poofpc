@@ -5,8 +5,10 @@
 //!     lock             held open and locked while the session is running
 //!     poofpc-session   marker: "PoofPC created this folder"
 //!     files\           what the user sees as C:\
+//!     browser\         everything the web browser stores
 //! ```
 
+use crate::links;
 use crate::vpath::is_reparse_point;
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -18,6 +20,7 @@ use uuid::Uuid;
 const MARKER: &str = "poofpc-session";
 const LOCK: &str = "lock";
 const FILES: &str = "files";
+const BROWSER: &str = "browser";
 
 pub struct Session {
     root: PathBuf,
@@ -76,6 +79,7 @@ impl Session {
         File::create_new(dir.join(MARKER))?;
         let files = dir.join(FILES);
         fs::create_dir(&files)?;
+        fs::create_dir(dir.join(BROWSER))?;
         Ok(Self {
             root,
             dir,
@@ -86,6 +90,11 @@ impl Session {
 
     pub fn files(&self) -> &Path {
         &self.files
+    }
+
+    /// Where the browser keeps its data. The user's own files never go here.
+    pub fn browser(&self) -> PathBuf {
+        self.dir.join(BROWSER)
     }
 
     /// Releases the lock and deletes the session.
@@ -169,23 +178,43 @@ fn verify_target(root: &Path, target: &Path) -> Result<(), Refusal> {
     }
     for entry in fs::read_dir(target)? {
         let name = entry?.file_name();
-        if ![FILES, LOCK, MARKER].iter().any(|known| name == *known) {
+        if ![FILES, BROWSER, LOCK, MARKER]
+            .iter()
+            .any(|known| name == *known)
+        {
             return Err(Refusal::UnexpectedContent);
         }
     }
     Ok(())
 }
 
-/// Only `files` is deleted recursively. The marker goes last, so that an interrupted deletion is
-/// still recognised and finished by the next start.
+/// Only `files` and `browser` are deleted recursively, and a problem with one does not keep the
+/// other. The marker goes last, so that an interrupted deletion is still recognised and finished by
+/// the next start.
 fn delete_session(root: &Path, target: &Path) -> Result<(), Refusal> {
     verify_target(root, target)?;
-    let files = target.join(FILES);
-    with_retries(|| fs::remove_dir_all(&files))?;
+    let [files, browser] = [FILES, BROWSER].map(|name| delete_tree(root, target, name));
+    files?;
+    browser?;
     with_retries(|| fs::remove_file(target.join(LOCK)))?;
     with_retries(|| fs::remove_file(target.join(MARKER)))?;
     with_retries(|| fs::remove_dir(target))?;
     Ok(())
+}
+
+/// Deletes `files` or `browser`. Only if that fails, removes the folder links inside it, never their
+/// targets, and tries once more.
+fn delete_tree(root: &Path, target: &Path, name: &str) -> Result<(), Refusal> {
+    let delete = || with_retries(|| fs::remove_dir_all(target.join(name)));
+    let Err(failed) = delete() else {
+        return Ok(());
+    };
+    // Time has passed, so everything that was true before is checked again.
+    verify_target(root, target)?;
+    if in_use(target) || links::remove(target, &[name]).unwrap_or(0) == 0 {
+        return Err(failed.into());
+    }
+    Ok(delete()?)
 }
 
 /// Antivirus and indexers hold files open for moments, so failures are retried for about 3 seconds.
@@ -221,6 +250,17 @@ pub mod tests {
                 false
             }
             Err(e) => panic!("CI must be able to create symlinks: {e}"),
+        }
+    }
+
+    /// The last pause of `with_retries` goes from 1.6 to 3.2 seconds after the start.
+    pub const BETWEEN_ATTEMPTS: Duration = Duration::from_millis(2000);
+
+    /// On a busy PC an attempt can still be running, and then its folder cannot be renamed yet.
+    pub fn rename_between_attempts(from: &Path, to: &Path) {
+        while fs::rename(from, to).is_err() {
+            assert!(from.exists(), "it was already deleted");
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -388,6 +428,31 @@ pub mod tests {
         let dir = s.files().parent().unwrap().to_path_buf();
         s.close().unwrap();
         assert!(!dir.exists());
+    }
+
+    /// All hard links to a file share its attributes, so clearing them here would change a file of
+    /// the user.
+    #[test]
+    fn deleting_a_read_only_hard_link_leaves_the_attributes_of_the_outside_file() {
+        use std::os::windows::fs::MetadataExt;
+        let f = fixture();
+        let s = Session::create(&f.root).unwrap();
+        let outside = f.outside.join("canary.txt");
+        read_only(&outside);
+        let before = fs::metadata(&outside).unwrap().file_attributes();
+        fs::create_dir_all(s.files().join("package")).unwrap();
+        for link in [
+            s.files().join(r"package\linked.txt"),
+            s.browser().join("linked.txt"),
+        ] {
+            fs::hard_link(&outside, link).unwrap();
+        }
+        s.close().unwrap();
+        assert_eq!(fs::read_dir(&f.root).unwrap().count(), 0);
+        let after = fs::metadata(&outside).unwrap();
+        assert!(after.permissions().readonly());
+        assert_eq!(after.file_attributes(), before);
+        f.assert_outside_intact();
     }
 
     fn read_only(p: &Path) {
@@ -785,5 +850,309 @@ pub mod tests {
 
     fn dir_file(session: &Path) -> PathBuf {
         session.join(FILES).join("precious.txt")
+    }
+
+    /// Something like what the browser engine leaves behind.
+    fn browse(session: &Session) -> PathBuf {
+        let profile = session.browser().join("EBWebView").join("Default");
+        fs::create_dir_all(profile.join("Cache")).unwrap();
+        fs::write(profile.join("Cookies"), "secret").unwrap();
+        fs::write(profile.join("Cache").join("data_0"), "x").unwrap();
+        profile
+    }
+
+    #[test]
+    fn create_makes_an_empty_browser_folder_next_to_the_files() {
+        let f = fixture();
+        let s = Session::create(&f.root).unwrap();
+        assert!(s.browser().is_dir());
+        assert_eq!(s.browser().parent(), s.files().parent());
+        assert_eq!(fs::read_dir(s.browser()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn close_deletes_the_browser_data() {
+        let f = fixture();
+        let s = Session::create(&f.root).unwrap();
+        browse(&s);
+        let dir = s.dir.clone();
+        s.close().unwrap();
+        assert!(!dir.exists());
+        f.assert_outside_intact();
+    }
+
+    #[test]
+    fn clean_leftovers_deletes_browser_data_and_spares_a_live_browser() {
+        let f = fixture();
+        let live = Session::create(&f.root).unwrap();
+        let cookies = browse(&live).join("Cookies");
+        let dead = Session::create(&f.root).unwrap();
+        browse(&dead);
+        let dead_dir = dead.dir.clone();
+        drop(dead);
+        let report = clean_leftovers(&f.root);
+        assert_eq!((report.deleted, report.in_use), (1, 1));
+        assert!(!dead_dir.exists() && cookies.exists());
+    }
+
+    /// Sessions from version 0.1.0 have no `browser` folder.
+    #[test]
+    fn clean_leftovers_deletes_sessions_without_a_browser_folder() {
+        let f = fixture();
+        let dir = f.leftover();
+        fs::remove_dir(dir.join(BROWSER)).unwrap();
+        assert_eq!(clean_leftovers(&f.root).deleted, 1);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn deletion_does_not_follow_links_inside_the_browser_data() {
+        let f = fixture();
+        let s = Session::create(&f.root).unwrap();
+        let profile = browse(&s);
+        junction::create(&f.outside, profile.join("junction")).unwrap();
+        symlink_file(&f.outside.join("canary.txt"), &profile.join("symlink"));
+        let dir = s.dir.clone();
+        s.close().unwrap();
+        assert!(!dir.exists());
+        f.assert_outside_intact();
+    }
+
+    #[test]
+    fn deletion_does_not_follow_a_browser_folder_replaced_by_a_junction() {
+        for by_the_next_start in [false, true] {
+            let f = fixture();
+            let s = Session::create(&f.root).unwrap();
+            let dir = s.dir.clone();
+            fs::remove_dir(s.browser()).unwrap();
+            junction::create(&f.outside, s.browser()).unwrap();
+            if by_the_next_start {
+                drop(s);
+                assert_eq!(clean_leftovers(&f.root).deleted, 1);
+            } else {
+                s.close().unwrap();
+            }
+            assert!(!dir.exists());
+            f.assert_outside_intact();
+        }
+    }
+
+    #[test]
+    fn a_locked_browser_file_delays_deletion_and_the_next_clean_finishes_it() {
+        let f = fixture();
+        let s = Session::create(&f.root).unwrap();
+        let handle = open_exclusively(&browse(&s).join("Cookies"));
+        fs::write(s.files().join("mine.txt"), "x").unwrap();
+        let dir = s.dir.clone();
+        let start = Instant::now();
+        assert!(matches!(s.close(), Err(Refusal::Io(_))));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(dir.join(MARKER).is_file(), "must stay recognisable");
+        assert!(
+            !dir.join(FILES).exists(),
+            "one folder must not keep the other"
+        );
+        drop(handle);
+        assert_eq!(clean_leftovers(&f.root).deleted, 1);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_locked_user_file_does_not_keep_the_browser_data() {
+        let f = fixture();
+        let s = Session::create(&f.root).unwrap();
+        browse(&s);
+        fs::write(s.files().join("busy.txt"), "x").unwrap();
+        let _handle = open_exclusively(&s.files().join("busy.txt"));
+        let dir = s.dir.clone();
+        assert!(matches!(s.close(), Err(Refusal::Io(_))));
+        assert!(!dir.join(BROWSER).exists() && dir.join(MARKER).is_file());
+    }
+
+    #[test]
+    fn a_browser_entry_that_is_not_a_folder_is_never_deleted_with_its_session() {
+        let f = fixture();
+        let dir = f.leftover();
+        fs::remove_dir(dir.join(BROWSER)).unwrap();
+        fs::write(dir.join(BROWSER), "unexpected").unwrap();
+        assert_eq!(clean_leftovers(&f.root).refused, 1);
+        assert!(dir.join(BROWSER).is_file() && dir.join(MARKER).is_file());
+    }
+
+    /// Links that nobody may list, which stop `remove_dir_all`, with targets on both sides.
+    fn add_closed_links(f: &Fixture, session: &Path) -> links::tests::Outside {
+        let outside = links::tests::Outside::create(f.root.parent().unwrap().join("other"));
+        let cache = session.join(FILES).join("INetCache");
+        fs::create_dir_all(cache.join("IE")).unwrap();
+        fs::write(cache.join("IE").join("page.htm"), "x").unwrap();
+        links::tests::closed_link(&cache.join("IE"), &cache.join("Content.IE5"));
+        links::tests::closed_link(&outside.dir, &cache.join("outside"));
+        links::tests::closed_link(session, &cache.join("IE").join("up"));
+        let profile = session.join(BROWSER).join("profile");
+        fs::create_dir(&profile).unwrap();
+        links::tests::closed_link(&outside.dir, &profile.join("jump"));
+        assert!(fs::remove_dir_all(session.join(FILES)).is_err());
+        outside
+    }
+
+    #[test]
+    fn links_that_deny_listing_do_not_keep_a_session() {
+        let f = fixture();
+        let s = Session::create(&f.root).unwrap();
+        let dir = s.files().parent().unwrap().to_path_buf();
+        let outside = add_closed_links(&f, &dir);
+        s.close().unwrap();
+        assert!(!dir.exists());
+        outside.assert_intact();
+    }
+
+    #[test]
+    fn clean_leftovers_deletes_a_session_with_links_that_deny_listing() {
+        let f = fixture();
+        let dir = f.leftover();
+        let outside = add_closed_links(&f, &dir);
+        assert_eq!(clean_leftovers(&f.root).deleted, 1);
+        assert!(!dir.exists());
+        outside.assert_intact();
+    }
+
+    #[test]
+    fn links_are_only_looked_for_after_a_failure() {
+        let f = fixture();
+        let s = Session::create(&f.root).unwrap();
+        junction::create(&f.outside, s.files().join("jump")).unwrap();
+        links::tests::at_each_step(|_| panic!("nothing had failed"));
+        s.close().unwrap();
+        assert_eq!(fs::read_dir(&f.root).unwrap().count(), 0);
+        f.assert_outside_intact();
+    }
+
+    /// Both a link and a locked file: what is left keeps its marker, and the next start ends it.
+    #[test]
+    fn a_failed_second_try_ends_in_bounded_time_and_leaves_the_rest_for_the_next_start() {
+        let f = fixture();
+        let s = Session::create(&f.root).unwrap();
+        let dir = s.files().parent().unwrap().to_path_buf();
+        let outside = add_closed_links(&f, &dir);
+        fs::write(s.files().join("busy.txt"), "x").unwrap();
+        let handle = open_exclusively(&s.files().join("busy.txt"));
+        let start = Instant::now();
+        assert!(matches!(s.close(), Err(Refusal::Io(_))));
+        assert!(start.elapsed() < Duration::from_secs(15));
+        assert!(dir.join(MARKER).is_file(), "must stay recognisable");
+        drop(handle);
+        assert_eq!(clean_leftovers(&f.root).deleted, 1);
+        assert!(!dir.exists());
+        outside.assert_intact();
+    }
+
+    /// The first attempts take about 3 seconds. What was true before them may not be any more.
+    #[test]
+    fn every_check_is_repeated_before_removing_links() {
+        type Change = fn(&Path) -> Option<File>;
+        let changes: [Change; 4] = [
+            |dir| File::create_new(dir.join("unexpected.txt")).ok(),
+            |dir| {
+                fs::remove_file(dir.join(MARKER)).unwrap();
+                None
+            },
+            |dir| {
+                let lock = File::open(dir.join(LOCK)).unwrap();
+                lock.try_lock().unwrap();
+                Some(lock)
+            },
+            // `sessions` becomes a link to the place it was moved to.
+            |dir| {
+                let (root, moved) = (dir.parent().unwrap(), dir.ancestors().nth(3).unwrap());
+                let moved = moved.join("moved");
+                rename_between_attempts(root, &moved);
+                junction::create(&moved, root).unwrap();
+                None
+            },
+        ];
+        std::thread::scope(|scope| {
+            for change in changes {
+                scope.spawn(move || {
+                    let f = fixture();
+                    let dir = f.leftover();
+                    let target = f.outside.join("sub");
+                    let links = [FILES, BROWSER].map(|name| dir.join(name).join("closed"));
+                    for link in &links {
+                        links::tests::closed_link(&target, link);
+                    }
+                    let _held = std::thread::scope(|scope| {
+                        let deletion = scope.spawn(|| delete_session(&f.root, &dir));
+                        std::thread::sleep(BETWEEN_ATTEMPTS);
+                        let held = change(&dir);
+                        assert!(deletion.join().unwrap().is_err());
+                        held
+                    });
+                    assert!(links.iter().all(|link| links::tests::exists(link)));
+                    f.assert_outside_intact();
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_files_folder_replaced_by_a_link_that_denies_listing_is_not_followed() {
+        let f = fixture();
+        let dir = f.leftover();
+        let outside = add_closed_links(&f, &dir);
+        fs::rename(dir.join(FILES), f.root.parent().unwrap().join("moved")).unwrap();
+        links::tests::closed_link(&outside.dir, &dir.join(FILES));
+        assert_eq!(clean_leftovers(&f.root).deleted, 0);
+        assert!(dir.join(MARKER).is_file());
+        outside.assert_intact();
+    }
+
+    /// Not a test by itself: cleans up until half of the links are gone, and waits to be killed.
+    #[test]
+    fn helper_clean_half() {
+        if let Some(root) = std::env::var_os("POOFPC_TEST_HALF") {
+            let mut links = 0;
+            links::tests::at_each_step(move |step| {
+                links += usize::from(step == links::Step::Remove);
+                if links == 3 {
+                    println!("\nHALF");
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+            });
+            clean_leftovers(Path::new(&root));
+        }
+    }
+
+    #[test]
+    fn a_cleanup_killed_halfway_is_finished_by_the_next_start() {
+        let f = fixture();
+        let dir = f.leftover();
+        let outside = links::tests::Outside::create(f.root.parent().unwrap().join("other"));
+        let links: Vec<_> = (0..5)
+            .map(|i| dir.join(FILES).join(format!("{i}")))
+            .collect();
+        for link in &links {
+            links::tests::closed_link(&outside.dir, link);
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "session::tests::helper_clean_half"])
+            .arg("--nocapture")
+            .env("POOFPC_TEST_HALF", &f.root)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let half = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .map_while(Result::ok)
+            .any(|l| l == "HALF");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(half, "the cleanup never got to the links");
+        assert!(dir.join(MARKER).is_file(), "must stay recognisable");
+        let left = links.iter().filter(|l| links::tests::exists(l)).count();
+        assert_eq!(left, 3);
+        outside.assert_intact();
+        assert_eq!(clean_leftovers(&f.root).deleted, 1);
+        assert!(!dir.exists());
+        outside.assert_intact();
     }
 }
