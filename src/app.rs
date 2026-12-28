@@ -51,7 +51,7 @@ struct Window {
 pub struct App {
     pub machine: Machine,
     pub tasks: Tasks,
-    browser: Browser,
+    pub browser: Browser,
     windows: Vec<Window>,
     opened: u64,
     /// Grows whenever files may have changed.
@@ -453,6 +453,11 @@ impl App {
 impl App {
     pub fn place(&mut self, window: usize, rect: Rect) {
         self.windows[window].default_rect = rect;
+    }
+
+    pub fn has_server(&self, window: usize) -> bool {
+        self.terminal(window)
+            .is_some_and(|t| !t.servers().is_empty())
     }
 
     pub fn close_all(&mut self) {

@@ -12,6 +12,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// A small web project (MIT) for the screenshots.
+const WEB_PROJECT: &str = "git clone https://github.com/xyflow/vite-react-flow-template";
 const BIG_REPOSITORY: &str = "git clone https://github.com/rust-lang/rust";
 
 pub struct Dev {
@@ -95,11 +97,12 @@ fn capture(ctx: &egui::Context, file: PathBuf, ready: &Arc<AtomicBool>) {
 fn screenshots(app: &mut App, ctx: &egui::Context, dir: &Path, dev: &Dev) -> bool {
     let waited = |ms| dev.since.elapsed() > Duration::from_millis(ms);
     let saved = || dev.ready.swap(false, Ordering::SeqCst);
-    let suffix = "";
-    let shot = |name: &str| capture(ctx, dir.join(format!("{name}{suffix}.png")), &dev.ready);
+    let shot = |name: &str| capture(ctx, dir.join(format!("{name}.png")), &dev.ready);
     let left = Rect::from_min_size(pos2(128.0, 26.0), vec2(520.0, 440.0));
     let right = Rect::from_min_size(pos2(596.0, 200.0), vec2(560.0, 400.0));
-    let middle = Rect::from_min_size(pos2(200.0, 80.0), vec2(800.0, 440.0));
+    let wide = Rect::from_min_size(pos2(128.0, 26.0), vec2(700.0, 560.0));
+    let page = Rect::from_min_size(pos2(440.0, 120.0), vec2(716.0, 500.0));
+    let low = Rect::from_min_size(pos2(150.0, 400.0), vec2(560.0, 230.0));
     match dev.stage {
         0 => {
             std::fs::create_dir_all(dir).expect("create the screenshot folder");
@@ -146,20 +149,77 @@ fn screenshots(app: &mut App, ctx: &egui::Context, dir: &Path, dev: &Dev) -> boo
             }
             app.close_all();
             let terminal = app.open_terminal();
-            app.place(terminal, middle);
-            app.run_in_terminal(terminal, BIG_REPOSITORY);
+            app.place(terminal, wide);
+            app.run_in_terminal(terminal, WEB_PROJECT);
             true
         }
-        11 => {
-            assert!(!waited(90_000), "the clone did not make progress");
-            app.progress(0)
-                .is_some_and(|p| p.label.starts_with("Receiving") && (35..90).contains(&p.percent))
-        }
-        12 => {
-            shot("clone");
+        11 | 12 => {
+            assert!(!waited(90_000), "the web project was not ready in time");
+            if app.is_busy(0) || !waited(300) {
+                return false;
+            }
+            let lines = ["cd vite-react-flow-template", "pnpm install"];
+            app.run_in_terminal(0, lines[dev.stage as usize - 11]);
             true
         }
-        13 => {
+        13 => !app.is_busy(0) && waited(300),
+        14 => {
+            shot("install");
+            true
+        }
+        15 => {
+            if !saved() {
+                return false;
+            }
+            app.open_browser(ctx);
+            app.place(1, page);
+            app.run_in_terminal(0, "pnpm dev");
+            true
+        }
+        16 => {
+            assert!(!waited(60_000), "the server did not start");
+            app.has_server(0) && app.browser.title() != "Browser"
+        }
+        17 | 21 => {
+            let ready = waited(2_500);
+            if ready {
+                app.browser.take_picture();
+            }
+            ready
+        }
+        18 => {
+            let ready = app.browser.has_picture() && waited(300);
+            if ready {
+                shot("web-project");
+            }
+            ready
+        }
+        19 => {
+            if !saved() {
+                return false;
+            }
+            // Editing a file while the server runs.
+            let terminal = app.open_terminal();
+            app.place(terminal, low);
+            app.run_in_terminal(terminal, "cd vite-react-flow-template");
+            true
+        }
+        20 => {
+            let ready = !app.is_busy(2) && waited(300);
+            if ready {
+                let edit = "echo .react-flow { background: #ffe3d6 } >> src/index.css";
+                app.run_in_terminal(2, edit);
+            }
+            ready
+        }
+        22 => {
+            let ready = app.browser.has_picture() && waited(300);
+            if ready {
+                shot("live-edit");
+            }
+            ready
+        }
+        23 => {
             if saved() {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
                 return true;

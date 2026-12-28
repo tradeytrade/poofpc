@@ -203,6 +203,20 @@ impl Browser {
         }
     }
 
+    /// A screenshot of the app does not include the page itself, only the picture behind it.
+    #[cfg(feature = "dev")]
+    pub fn take_picture(&mut self) {
+        self.picture = None;
+        if let Some(engine) = &self.engine {
+            engine.capture();
+        }
+    }
+
+    #[cfg(feature = "dev")]
+    pub fn has_picture(&self) -> bool {
+        self.picture.is_some()
+    }
+
     pub fn title(&self) -> &str {
         if self.is_home() || self.page.title.is_empty() {
             "Browser"
