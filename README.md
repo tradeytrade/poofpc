@@ -13,8 +13,6 @@
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-3fc1a5" alt="Windows 10 and 11">
 </p>
 
-<p align="center">English · <a href="README.es.md">Español</a></p>
-
 ![A terminal and a file explorer open on the PoofPC desktop, showing the same files](docs/terminal-and-explorer.png)
 
 PoofPC is a small Windows app that looks like a computer of its own, with a desktop, a terminal and a file explorer.
@@ -35,7 +33,6 @@ or 11, 64-bit · nothing to install · no admin rights · no telemetry
 - **A file explorer** with sorting, copy, cut, paste, rename, delete and a text viewer. It stays in sync with the terminal.
 - **Fast Git clones** of public repositories, with live progress and a Cancel button.
 - **Light.** One small `.exe` that uses almost no CPU when idle.
-- **English and Spanish**, chosen from your system and switchable at any time.
 
 | Empty desktop | Cloning a repository |
 |---|---|

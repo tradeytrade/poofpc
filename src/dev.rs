@@ -5,7 +5,6 @@
 
 use crate::app::App;
 use crate::fsops;
-use crate::lang::Lang;
 use crate::vpath::VPath;
 use eframe::egui::{self, Rect, ViewportCommand, pos2, vec2};
 use std::path::{Path, PathBuf};
@@ -41,11 +40,6 @@ pub fn attach(app: &mut App) {
         (Some(dir), _) => Mode::Screenshots(dir),
         (_, Some(file)) => Mode::Measure(file),
         _ => return,
-    };
-    app.lang = if args.iter().any(|a| a == "--es") {
-        Lang::Es
-    } else {
-        Lang::En
     };
     app.dev = Some(Dev {
         mode,
@@ -101,7 +95,7 @@ fn capture(ctx: &egui::Context, file: PathBuf, ready: &Arc<AtomicBool>) {
 fn screenshots(app: &mut App, ctx: &egui::Context, dir: &Path, dev: &Dev) -> bool {
     let waited = |ms| dev.since.elapsed() > Duration::from_millis(ms);
     let saved = || dev.ready.swap(false, Ordering::SeqCst);
-    let suffix = app.lang.t("", "-es");
+    let suffix = "";
     let shot = |name: &str| capture(ctx, dir.join(format!("{name}{suffix}.png")), &dev.ready);
     let left = Rect::from_min_size(pos2(128.0, 26.0), vec2(520.0, 440.0));
     let right = Rect::from_min_size(pos2(596.0, 200.0), vec2(560.0, 400.0));
@@ -109,7 +103,7 @@ fn screenshots(app: &mut App, ctx: &egui::Context, dir: &Path, dev: &Dev) -> boo
     match dev.stage {
         0 => {
             std::fs::create_dir_all(dir).expect("create the screenshot folder");
-            sample_files(&app.machine.root, app.lang);
+            sample_files(&app.machine.root);
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(1180.0, 720.0)));
             true
         }
@@ -124,19 +118,12 @@ fn screenshots(app: &mut App, ctx: &egui::Context, dir: &Path, dev: &Dev) -> boo
             }
             let terminal = app.open_terminal();
             app.place(terminal, left);
-            app.run_in_terminal(terminal, app.lang.t("cd projects", "cd proyectos"));
+            app.run_in_terminal(terminal, "cd projects");
             true
         }
         5..=7 => {
             // One command after another, each once the previous one has finished.
-            let lines = [
-                "tree",
-                app.lang.t(
-                    "echo Remember the milk > todo.txt",
-                    "echo Comprar leche > tareas.txt",
-                ),
-                "dir",
-            ];
+            let lines = ["tree", "echo Remember the milk > todo.txt", "dir"];
             if app.is_busy(0) {
                 return false;
             }
@@ -144,7 +131,7 @@ fn screenshots(app: &mut App, ctx: &egui::Context, dir: &Path, dev: &Dev) -> boo
             if dev.stage == 7 {
                 let explorer = app.open_explorer();
                 app.place(explorer, right);
-                let folder = app.lang.t("projects", "proyectos");
+                let folder = "projects";
                 app.browse(explorer, VPath::default().child(folder).unwrap());
             }
             true
@@ -183,31 +170,19 @@ fn screenshots(app: &mut App, ctx: &egui::Context, dir: &Path, dev: &Dev) -> boo
     }
 }
 
-fn sample_files(root: &Path, lang: Lang) {
+fn sample_files(root: &Path) {
     let p = |path: &str| VPath::default().join(path).expect("a valid sample path");
-    let projects = lang.t("projects", "proyectos");
-    let photos = lang.t("photos", "fotos");
-    for folder in [
-        format!(r"{projects}\{}", lang.t("weather-app", "app-del-tiempo")),
-        format!(r"{projects}\{}", lang.t("recipes", "recetas")),
-        photos.to_owned(),
-    ] {
-        fsops::create_folder(root, &p(&folder)).expect("create a sample folder");
+    for folder in [r"projects\weather-app", r"projects\recipes", "photos"] {
+        fsops::create_folder(root, &p(folder)).expect("create a sample folder");
     }
-    let readme = format!(
-        r"{projects}\{}\README.md",
-        lang.t("weather-app", "app-del-tiempo")
-    );
-    let pasta = format!(r"{projects}\{0}\pasta.txt", lang.t("recipes", "recetas"));
-    let bread = format!(
-        r"{projects}\{}\{}.txt",
-        lang.t("recipes", "recetas"),
-        lang.t("bread", "pan")
-    );
-    let plan = format!(r"{projects}\plan.md");
-    for (path, size) in [(readme, 900), (pasta, 400), (bread, 2_300), (plan, 5_600)] {
+    for (path, size) in [
+        (r"projects\weather-app\README.md", 900),
+        (r"projects\recipes\pasta.txt", 400),
+        (r"projects\recipes\bread.txt", 2_300),
+        (r"projects\plan.md", 5_600),
+    ] {
         let text = "Sample text for the screenshots.\r\n".repeat(size / 34 + 1);
-        fsops::write(root, &p(&path), &text, false).expect("write a sample file");
+        fsops::write(root, &p(path), &text, false).expect("write a sample file");
     }
 }
 

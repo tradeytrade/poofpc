@@ -2,7 +2,6 @@
 
 use crate::explorer::{self, Clipboard, Explorer};
 use crate::fsops::FsError;
-use crate::lang::Lang;
 use crate::shell::{Machine, Style};
 use crate::tasks::{Task, Tasks};
 use crate::terminal::Terminal;
@@ -50,7 +49,6 @@ struct Window {
 pub struct App {
     pub machine: Machine,
     pub tasks: Tasks,
-    pub lang: Lang,
     windows: Vec<Window>,
     opened: u64,
     /// Grows whenever files may have changed.
@@ -77,7 +75,6 @@ impl App {
         Self {
             machine,
             tasks: Tasks::new(ctx.clone()),
-            lang: Lang::of_system(),
             windows: Vec::new(),
             opened: 0,
             version: 0,
@@ -106,7 +103,7 @@ impl App {
 
     /// Returns the index of the new window.
     pub fn open_terminal(&mut self) -> usize {
-        let terminal = Terminal::new(self.lang);
+        let terminal = Terminal::new();
         self.open(Content::Terminal(Box::new(terminal)), vec2(700.0, 420.0))
     }
 
@@ -153,7 +150,7 @@ impl App {
 
     pub fn run_in_terminal(&mut self, window: usize, line: &str) {
         if let Content::Terminal(t) = &mut self.windows[window].content {
-            t.submit(line.to_owned(), &self.machine, self.lang, &self.tasks);
+            t.submit(line.to_owned(), &self.machine, &self.tasks);
         }
     }
 
@@ -167,8 +164,8 @@ impl App {
                     changed |= outcome.files_changed;
                     window.open &= !outcome.exit;
                 }
-                Content::Explorer(e) => changed |= e.update(self.lang).files_changed,
-                Content::Viewer(v) => v.update(self.lang),
+                Content::Explorer(e) => changed |= e.update().files_changed,
+                Content::Viewer(v) => v.update(),
                 Content::Clone(_) | Content::About => {}
             }
         }
@@ -199,9 +196,9 @@ impl App {
         }
         let icons = [
             (Icon::Terminal, "Terminal"),
-            (Icon::Folder, self.lang.t("Files", "Archivos")),
-            (Icon::Clone, self.lang.t("Clone a repo", "Clonar un repo")),
-            (Icon::About, self.lang.t("About", "Acerca de")),
+            (Icon::Folder, "Files"),
+            (Icon::Clone, "Clone a repo"),
+            (Icon::About, "About"),
         ];
         for (i, (icon, name)) in icons.into_iter().enumerate() {
             let cell = Rect::from_min_size(
@@ -251,8 +248,8 @@ impl App {
             }
             for (icon, name) in [
                 (Icon::Terminal, "Terminal"),
-                (Icon::Folder, self.lang.t("Files", "Archivos")),
-                (Icon::Clone, self.lang.t("Clone a repo", "Clonar un repo")),
+                (Icon::Folder, "Files"),
+                (Icon::Clone, "Clone a repo"),
             ] {
                 let (rect, response) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
                 if response.hovered() {
@@ -266,14 +263,6 @@ impl App {
             ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.show_clock(ui);
-                let (code, other) = match self.lang {
-                    Lang::En => ("EN", Lang::Es),
-                    Lang::Es => ("ES", Lang::En),
-                };
-                let hint = self.lang.t("Cambiar a español", "Switch to English");
-                if ui.button(code).on_hover_text(hint).clicked() {
-                    self.lang = other;
-                }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     self.show_window_buttons(ui, top);
                 });
@@ -301,7 +290,7 @@ impl App {
             (ui.available_width() / self.windows.len().max(1) as f32 - 8.0).clamp(36.0, 150.0);
         for window in &mut self.windows {
             let on_top = window.layer == top && !window.minimized;
-            let title = RichText::new(window.title(self.lang)).size(12.5);
+            let title = RichText::new(window.title()).size(12.5);
             let title = if window.minimized {
                 title.weak()
             } else {
@@ -330,7 +319,7 @@ impl App {
         let mut open_text = None;
         let mut clone = None;
         for window in self.windows.iter_mut().filter(|w| !w.minimized) {
-            let title = RichText::new(window.title(self.lang)).size(13.5).strong();
+            let title = RichText::new(window.title()).size(13.5).strong();
             let active = window.layer == top;
             let resizable = !matches!(window.content, Content::About | Content::Clone(_));
             let shown = egui::Window::new(title)
@@ -343,12 +332,11 @@ impl App {
                 .constrain_to(area)
                 .show(ctx, |ui| match &mut window.content {
                     Content::Terminal(t) => {
-                        t.show(ui, window.id, active, &self.machine, self.lang, &self.tasks);
+                        t.show(ui, window.id, active, &self.machine, &self.tasks);
                     }
                     Content::Explorer(e) => {
                         let mut cx = explorer::Context {
                             machine: &self.machine,
-                            lang: self.lang,
                             tasks: &self.tasks,
                             clipboard: &mut self.clipboard,
                             version: self.version,
@@ -364,14 +352,14 @@ impl App {
                         {
                             ui.ctx().copy_text(v.view.selected_text());
                         }
-                        v.view.show(ui, self.lang, |_| {}, |_| {});
+                        v.view.show(ui, |_| {}, |_| {});
                     }
                     Content::Clone(form) => {
-                        if let Some(line) = form.show(ui, self.lang, self.machine.git.is_some()) {
+                        if let Some(line) = form.show(ui, self.machine.git.is_some()) {
                             clone = Some((window.id, line));
                         }
                     }
-                    Content::About => show_about(ui, self.lang, &self.logo),
+                    Content::About => show_about(ui, &self.logo),
                 });
             if let Some(shown) = shown {
                 window.layer = Some(shown.response.layer_id);
@@ -441,18 +429,16 @@ impl App {
 }
 
 impl Window {
-    fn title(&self, lang: Lang) -> String {
+    fn title(&self) -> String {
         match &self.content {
             Content::Terminal(_) => "Terminal".to_owned(),
             Content::Explorer(e) => {
                 let name = e.folder().name().unwrap_or("C:\\");
-                format!("{} – {name}", lang.t("Files", "Archivos"))
+                format!("Files – {name}")
             }
             Content::Viewer(v) => v.title.clone(),
-            Content::Clone(_) => lang
-                .t("Clone a repository", "Clonar un repositorio")
-                .to_owned(),
-            Content::About => lang.t("About PoofPC", "Acerca de PoofPC").to_owned(),
+            Content::Clone(_) => "Clone a repository".to_owned(),
+            Content::About => "About PoofPC".to_owned(),
         }
     }
 
@@ -464,7 +450,7 @@ impl Window {
 }
 
 impl Viewer {
-    fn update(&mut self, lang: Lang) {
+    fn update(&mut self) {
         let Some(task) = &self.loading else { return };
         let (results, done) = task.poll();
         if done {
@@ -477,14 +463,11 @@ impl Viewer {
                         self.view.push(Style::Normal, line);
                     }
                     if longer {
-                        let note = lang.t(
-                            "Only the first 1 MB is shown.",
-                            "Solo se muestra el primer MB.",
-                        );
+                        let note = "Only the first 1 MB is shown.";
                         self.view.push(Style::Dim, note);
                     }
                 }
-                Err(e) => self.view.push(Style::Error, &lang.fs_error(&e)),
+                Err(e) => self.view.push(Style::Error, &e.to_string()),
             }
         }
     }
@@ -492,13 +475,10 @@ impl Viewer {
 
 impl CloneForm {
     /// Returns the terminal command to run once the user confirms.
-    fn show(&mut self, ui: &mut Ui, lang: Lang, has_git: bool) -> Option<String> {
-        ui.label(lang.t(
-            "Address of a public repository:",
-            "Dirección de un repositorio público:",
-        ));
+    fn show(&mut self, ui: &mut Ui, has_git: bool) -> Option<String> {
+        ui.label("Address of a public repository:");
         let id = ui.scope_id().with("url");
-        let response = text_field::show(ui, lang, id, &mut self.url, |ui, edit| {
+        let response = text_field::show(ui, id, &mut self.url, |ui, edit| {
             let edit = edit.hint_text("https://github.com/owner/project");
             ui.add(edit.desired_width(f32::INFINITY).margin(vec2(8.0, 6.0)))
         });
@@ -506,27 +486,21 @@ impl CloneForm {
             response.request_focus();
         }
         let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        ui.checkbox(
-            &mut self.full_history,
-            lang.t("Full history (slower)", "Historial completo (más lento)"),
-        );
+        ui.checkbox(&mut self.full_history, "Full history (slower)");
         let url = self.url.trim().to_owned();
         let refusal = git::filter(&["clone".to_owned(), url.clone()]).err();
         ui.add_space(4.0);
         let mut confirmed = enter;
         ui.horizontal(|ui| {
-            let button = egui::Button::new(lang.t("Clone", "Clonar"));
+            let button = egui::Button::new("Clone");
             confirmed |= ui
                 .add_enabled(refusal.is_none() && has_git, button)
                 .clicked();
             if !has_git {
-                let text = lang.t(
-                    "Git is not installed on this PC.",
-                    "Git no está instalado en este PC.",
-                );
+                let text = "Git is not installed on this PC.";
                 ui.colored_label(theme::WARM, text);
             } else if let Some(refusal) = refusal.as_ref().filter(|_| !url.is_empty()) {
-                ui.colored_label(theme::WARM, lang.git_refusal(refusal));
+                ui.colored_label(theme::WARM, refusal.to_string());
             }
         });
         let flag = if self.full_history {
@@ -538,24 +512,17 @@ impl CloneForm {
     }
 }
 
-fn show_about(ui: &mut Ui, lang: Lang, logo: &egui::TextureHandle) {
+fn show_about(ui: &mut Ui, logo: &egui::TextureHandle) {
     ui.vertical_centered(|ui| {
         ui.add_space(6.0);
         ui.add(egui::Image::new(logo).fit_to_exact_size(vec2(76.0, 76.0)));
         ui.heading("PoofPC");
-        ui.weak(format!("{} {}", lang.t("Version", "Versión"), env!("CARGO_PKG_VERSION")));
+        ui.weak(concat!("Version ", env!("CARGO_PKG_VERSION")));
         ui.add_space(6.0);
-        ui.label(lang.t(
-            "A tiny disposable PC. Close it and poof, it's gone.",
-            "Un PC diminuto de usar y tirar. Ciérralo y, puf, desaparece.",
-        ));
+        ui.label("A tiny disposable PC. Close it and poof, it's gone.");
         ui.add_space(6.0);
-        ui.weak(lang.t(
-            "This is not a virtual machine or a security sandbox. It never runs the files you keep in it, \
-             and closing it is normal deletion, not secure erasure.",
-            "No es una máquina virtual ni un entorno aislado de seguridad. Nunca ejecuta los archivos que guardas, \
-             y al cerrarlo se borran de forma normal, no con un borrado seguro.",
-        ));
+        ui.weak("This is not a virtual machine or a security sandbox. It never runs the files you keep in it, \
+             and closing it is normal deletion, not secure erasure.");
         ui.add_space(6.0);
     });
 }
@@ -623,8 +590,7 @@ mod tests {
             git: git::find(),
         };
         let ctx = egui::Context::default();
-        let mut app = App::new(&ctx, machine);
-        app.lang = Lang::En;
+        let app = App::new(&ctx, machine);
         let mut desk = Desk {
             _tmp: tmp,
             root,
@@ -1028,7 +994,7 @@ mod tests {
     }
 
     #[test]
-    fn a_context_menu_creates_folders_and_the_language_can_be_switched() {
+    fn a_context_menu_creates_folders() {
         let mut d = desk();
         d.open_from_desktop("Files");
         let empty = d.find("This folder is empty");
@@ -1041,9 +1007,6 @@ mod tests {
         let item = d.find("New folder");
         d.click(item);
         d.wait("the folder", |d| d.root.join("New folder").is_dir());
-        let language = d.find("EN");
-        d.click(language);
-        d.find("Archivos");
     }
 
     #[test]

@@ -30,13 +30,14 @@ cargo test network -- --ignored
 - Commands are written in Rust. Never call `cmd.exe` or PowerShell, and only run Git through `src/git.rs`.
 - Never claim or imply that PoofPC is a sandbox, and never run files from a session.
 - Keep file, Git and deletion work off the UI thread.
-- Add visible text in both English and Spanish.
+- Everything is in English: visible text, code, comments, documentation, commits and release notes. Text that people
+  type, file names, paths and the clipboard keep full support for accents and every other letter.
 
 ## Developer tools
 
 These are compiled only with the `dev` feature and are not part of a release:
 
 ```powershell
-cargo run --release --features dev -- --screenshots shots        # add --es for Spanish
+cargo run --release --features dev -- --screenshots shots
 cargo run --release --features dev -- --measure report.txt
 ```

@@ -1,7 +1,6 @@
 //! The file explorer window. Folders are read, sorted and changed on background threads only.
 
 use crate::fsops::{self, Delete, Entry, FsError, SortBy};
-use crate::lang::Lang;
 use crate::shell::{self, Machine};
 use crate::tasks::{Task, Tasks};
 use crate::text_field;
@@ -26,7 +25,6 @@ pub struct Clipboard {
 /// What an explorer window needs from the app.
 pub struct Context<'a> {
     pub machine: &'a Machine,
-    pub lang: Lang,
     pub tasks: &'a Tasks,
     pub clipboard: &'a mut Option<Clipboard>,
     /// Grows whenever files may have changed, which makes cached folders stale.
@@ -146,14 +144,14 @@ impl Explorer {
     }
 
     /// Takes in the results of background work.
-    pub fn update(&mut self, lang: Lang) -> Outcome {
+    pub fn update(&mut self) -> Outcome {
         if let Some(task) = &self.loading {
             let (mut loaded, done) = task.poll();
             if done {
                 self.loading = None;
             }
             if let Some(loaded) = loaded.pop() {
-                self.take_listing(loaded, lang);
+                self.take_listing(loaded);
             }
         }
         let mut outcome = Outcome::default();
@@ -161,7 +159,7 @@ impl Explorer {
             let (results, done) = task.poll();
             match results.into_iter().next() {
                 Some(Ok(Some(created))) => self.name_new_folder(&created),
-                Some(Err(e)) => self.error = Some(lang.fs_error(&e)),
+                Some(Err(e)) => self.error = Some(e.to_string()),
                 _ => {}
             }
             if done {
@@ -183,7 +181,7 @@ impl Explorer {
         }
     }
 
-    fn take_listing(&mut self, loaded: Loaded, lang: Lang) {
+    fn take_listing(&mut self, loaded: Loaded) {
         match loaded.result {
             Ok(entries) => {
                 if loaded.folder == self.folder {
@@ -213,7 +211,7 @@ impl Explorer {
                     Some(parent) if matches!(e, FsError::NotFound) && !self.back.is_empty() => {
                         self.enter(parent);
                     }
-                    _ => self.error = Some(lang.fs_error(&e)),
+                    _ => self.error = Some(e.to_string()),
                 }
             }
         }
@@ -289,20 +287,19 @@ impl Explorer {
     /// Shows the window contents. Returns a text file the user wants to read.
     pub fn show(&mut self, ui: &mut Ui, active: bool, cx: &mut Context) -> Option<VPath> {
         self.load_if_needed(cx);
-        let lang = cx.lang;
         let mut action = None;
         // Checked before and after: the Enter that ends typing in the address bar also ends its focus.
         let was_typing = ui.ctx().egui_wants_keyboard_input();
-        self.show_toolbar(ui, lang, &mut action);
+        self.show_toolbar(ui, &mut action);
         let entries = self.cache.get(&self.folder).map(|l| l.entries.clone());
-        self.show_status(ui, lang, entries.as_deref());
+        self.show_status(ui, entries.as_deref());
         let entries = entries.unwrap_or_default();
         let typing = was_typing || ui.ctx().egui_wants_keyboard_input();
         if active && !typing && self.confirming.is_none() {
             self.handle_keys(ui, &entries, &mut action);
         }
-        self.show_header(ui, lang);
-        self.show_rows(ui, lang, cx, &entries, &mut action);
+        self.show_header(ui);
+        self.show_rows(ui, cx, &entries, &mut action);
         self.show_confirmation(ui, cx);
         self.act(action?, ui, cx)
     }
@@ -322,7 +319,7 @@ impl Explorer {
             }
             Action::NewFolder => {
                 let folder = self.folder.clone();
-                let name = cx.lang.t("New folder", "Nueva carpeta").to_owned();
+                let name = "New folder".to_owned();
                 self.work(cx, move |root, _| {
                     let created = fsops::free_name(root, &folder, &name)?;
                     fsops::create_folder(root, &created)?;
@@ -397,39 +394,34 @@ impl Explorer {
             .collect()
     }
 
-    fn show_toolbar(&mut self, ui: &mut Ui, lang: Lang, action: &mut Option<Action>) {
+    fn show_toolbar(&mut self, ui: &mut Ui, action: &mut Option<Action>) {
         ui.horizontal(|ui| {
             let button = |ui: &mut Ui, enabled, glyph, name: &str| {
                 theme::glyph_button(ui, enabled, glyph, name).clicked()
             };
-            if button(
-                ui,
-                !self.back.is_empty(),
-                Glyph::Left,
-                lang.t("Back", "Atrás"),
-            ) {
+            if button(ui, !self.back.is_empty(), Glyph::Left, "Back") {
                 *action = Some(Action::Back);
             }
-            if button(ui, !self.folder.is_root(), Glyph::Up, lang.t("Up", "Subir")) {
+            if button(ui, !self.folder.is_root(), Glyph::Up, "Up") {
                 *action = self.folder.parent().map(Action::Open);
             }
-            if button(ui, true, Glyph::Refresh, lang.t("Refresh", "Actualizar")) {
+            if button(ui, true, Glyph::Refresh, "Refresh") {
                 *action = Some(Action::Refresh);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let new_folder = egui::Button::new(lang.t("New folder", "Nueva carpeta"));
+                let new_folder = egui::Button::new("New folder");
                 if ui.add_enabled(self.working.is_none(), new_folder).clicked() {
                     *action = Some(Action::NewFolder);
                 }
                 let id = ui.scope_id().with("address");
-                let response = text_field::show(ui, lang, id, &mut self.address, |ui, edit| {
+                let response = text_field::show(ui, id, &mut self.address, |ui, edit| {
                     ui.add(edit.desired_width(f32::INFINITY).margin(vec2(8.0, 5.0)))
                 });
                 if response.lost_focus() {
                     if ui.input(|i| i.key_pressed(Key::Enter)) {
                         match self.folder.join(self.address.trim()) {
                             Ok(folder) => *action = Some(Action::Open(folder)),
-                            Err(e) => self.error = Some(lang.path_error(&e)),
+                            Err(e) => self.error = Some(e.to_string()),
                         }
                     }
                     self.address = self.folder.to_string();
@@ -439,28 +431,26 @@ impl Explorer {
         ui.add_space(2.0);
     }
 
-    fn show_status(&mut self, ui: &mut Ui, lang: Lang, entries: Option<&Vec<Entry>>) {
+    fn show_status(&mut self, ui: &mut Ui, entries: Option<&Vec<Entry>>) {
         egui::Panel::bottom(ui.scope_id().with("status"))
             .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 4)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if let Some(work) = &self.working {
-                        ui.weak(lang.t("Working…", "Trabajando…"));
-                        if ui.small_button(lang.t("Cancel", "Cancelar")).clicked() {
+                        ui.weak("Working…");
+                        if ui.small_button("Cancel").clicked() {
                             work.job.cancel();
                         }
                     } else if let Some(error) = &self.error {
                         ui.colored_label(theme::WARM, error);
                     } else if let Some(entries) = entries {
-                        let mut text =
-                            format!("{}: {}", lang.t("Items", "Elementos"), entries.len());
+                        let mut text = format!("Items: {}", entries.len());
                         if !self.selected.is_empty() {
-                            let selected = lang.t("Selected", "Seleccionados");
-                            text += &format!("  ·  {selected}: {}", self.selected.len());
+                            text += &format!("  ·  Selected: {}", self.selected.len());
                         }
                         ui.weak(text);
                     } else {
-                        ui.weak(lang.t("Loading…", "Cargando…"));
+                        ui.weak("Loading…");
                     }
                 });
             });
@@ -524,28 +514,13 @@ impl Explorer {
         })
     }
 
-    fn show_header(&mut self, ui: &mut Ui, lang: Lang) {
+    fn show_header(&mut self, ui: &mut Ui) {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
         let columns = Columns::of(rect);
         for (by, text, x, align) in [
-            (
-                SortBy::Name,
-                lang.t("Name", "Nombre"),
-                columns.name,
-                Align2::LEFT_CENTER,
-            ),
-            (
-                SortBy::Size,
-                lang.t("Size", "Tamaño"),
-                columns.size,
-                Align2::RIGHT_CENTER,
-            ),
-            (
-                SortBy::Date,
-                lang.t("Date", "Fecha"),
-                columns.date,
-                Align2::LEFT_CENTER,
-            ),
+            (SortBy::Name, "Name", columns.name, Align2::LEFT_CENTER),
+            (SortBy::Size, "Size", columns.size, Align2::RIGHT_CENTER),
+            (SortBy::Date, "Date", columns.date, Align2::LEFT_CENTER),
         ] {
             let left = if by == SortBy::Size { x - 80.0 } else { x };
             let right = match by {
@@ -585,7 +560,6 @@ impl Explorer {
     fn show_rows(
         &mut self,
         ui: &mut Ui,
-        lang: Lang,
         cx: &Context,
         entries: &[Entry],
         action: &mut Option<Action>,
@@ -614,20 +588,20 @@ impl Explorer {
             self.selected.clear();
         }
         background.context_menu(|ui| {
-            self.menu(ui, lang, cx.clipboard.is_some(), None, action);
+            self.menu(ui, cx.clipboard.is_some(), None, action);
         });
         if entries.is_empty() && self.cache.contains_key(&self.folder) {
             ui.painter().text(
                 background.rect.center(),
                 Align2::CENTER_CENTER,
-                lang.t("This folder is empty", "Esta carpeta está vacía"),
+                "This folder is empty",
                 FontId::proportional(14.0),
                 theme::DIM,
             );
         }
         let output = area.show_rows(ui, ROW, entries.len(), |ui, visible| {
             for row in visible {
-                self.show_row(ui, lang, cx, entries, row, action);
+                self.show_row(ui, cx, entries, row, action);
             }
         });
         let offset = output.state.clamped_offset().y;
@@ -638,7 +612,6 @@ impl Explorer {
     fn show_row(
         &mut self,
         ui: &mut Ui,
-        lang: Lang,
         cx: &Context,
         entries: &[Entry],
         row: usize,
@@ -722,14 +695,13 @@ impl Explorer {
             self.select_only(entries, row);
         }
         response.context_menu(|ui| {
-            self.menu(ui, lang, cx.clipboard.is_some(), Some(entry), action);
+            self.menu(ui, cx.clipboard.is_some(), Some(entry), action);
         });
     }
 
     fn menu(
         &self,
         ui: &mut Ui,
-        lang: Lang,
         can_paste: bool,
         entry: Option<&Entry>,
         action: &mut Option<Action>,
@@ -742,40 +714,15 @@ impl Explorer {
         };
         if let Some(entry) = entry {
             let one = self.selected.len() == 1;
-            item(ui, one, lang.t("Open", "Abrir"), self.open_action(entry));
-            item(
-                ui,
-                true,
-                lang.t("Copy", "Copiar"),
-                Some(Action::Copy { cut: false }),
-            );
-            item(
-                ui,
-                true,
-                lang.t("Cut", "Cortar"),
-                Some(Action::Copy { cut: true }),
-            );
-            item(
-                ui,
-                one,
-                lang.t("Rename", "Cambiar nombre"),
-                Some(Action::StartRename),
-            );
-            item(
-                ui,
-                true,
-                lang.t("Delete", "Eliminar"),
-                Some(Action::AskDelete),
-            );
+            item(ui, one, "Open", self.open_action(entry));
+            item(ui, true, "Copy", Some(Action::Copy { cut: false }));
+            item(ui, true, "Cut", Some(Action::Copy { cut: true }));
+            item(ui, one, "Rename", Some(Action::StartRename));
+            item(ui, true, "Delete", Some(Action::AskDelete));
         } else {
-            item(
-                ui,
-                true,
-                lang.t("New folder", "Nueva carpeta"),
-                Some(Action::NewFolder),
-            );
+            item(ui, true, "New folder", Some(Action::NewFolder));
         }
-        item(ui, can_paste, lang.t("Paste", "Pegar"), Some(Action::Paste));
+        item(ui, can_paste, "Paste", Some(Action::Paste));
     }
 
     fn show_rename(&mut self, ui: &mut Ui, cx: &Context, area: Rect) {
@@ -784,7 +731,7 @@ impl Explorer {
         };
         let id = ui.scope_id().with("rename");
         let first_time = egui::TextEdit::load_state(ui.ctx(), id).is_none();
-        let response = text_field::show(ui, cx.lang, id, new, |ui, edit| ui.put(area, edit));
+        let response = text_field::show(ui, id, new, |ui, edit| ui.put(area, edit));
         if first_time {
             response.request_focus();
             if *created {
@@ -809,7 +756,7 @@ impl Explorer {
                         fsops::rename(root, &from, &to).map(|()| None)
                     });
                 }
-                Err(e) => self.error = Some(cx.lang.path_error(&e)),
+                Err(e) => self.error = Some(e.to_string()),
             }
         }
     }
@@ -818,30 +765,26 @@ impl Explorer {
         let Some(names) = &self.confirming else {
             return;
         };
-        let lang = cx.lang;
         let mut answer = None;
         let modal = egui::Modal::new(ui.scope_id().with("confirm")).show(ui.ctx(), |ui| {
             ui.set_max_width(340.0);
-            ui.heading(lang.t("Delete?", "¿Eliminar?"));
+            ui.heading("Delete?");
             let what = match names.as_slice() {
                 [one] => format!("“{one}”"),
-                many => format!("{} {}", many.len(), lang.t("items", "elementos")),
+                many => format!("{} items", many.len()),
             };
             ui.label(what);
-            ui.weak(lang.t(
-                "There is no recycle bin. This cannot be undone.",
-                "No hay papelera. No se puede deshacer.",
-            ));
+            ui.weak("There is no recycle bin. This cannot be undone.");
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let delete = egui::RichText::new(lang.t("Delete", "Eliminar")).color(theme::NIGHT);
+                let delete = egui::RichText::new("Delete").color(theme::NIGHT);
                 if ui
                     .add(egui::Button::new(delete).fill(theme::WARM))
                     .clicked()
                 {
                     answer = Some(true);
                 }
-                if ui.button(lang.t("Cancel", "Cancelar")).clicked() {
+                if ui.button("Cancel").clicked() {
                     answer = Some(false);
                 }
             });
@@ -931,10 +874,9 @@ mod tests {
             let mut clipboard = None;
             loop {
                 assert!(Instant::now() < end, "did not settle");
-                explorer.update(Lang::En);
+                explorer.update();
                 explorer.load_if_needed(&Context {
                     machine: &machine,
-                    lang: Lang::En,
                     tasks: &tasks,
                     clipboard: &mut clipboard,
                     version,

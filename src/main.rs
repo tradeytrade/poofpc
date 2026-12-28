@@ -9,7 +9,7 @@ mod explorer;
 mod fsops;
 mod git;
 mod job;
-mod lang;
+mod messages;
 mod session;
 mod shell;
 mod tasks;
@@ -21,7 +21,6 @@ mod vpath;
 mod webview;
 
 use eframe::egui;
-use lang::Lang;
 use session::Session;
 
 fn main() {
@@ -32,7 +31,6 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
-    let lang = Lang::of_system();
     let session = session::sessions_root(std::env::var_os("LOCALAPPDATA"))
         .and_then(|root| {
             let session = Session::create(&root)?;
@@ -40,11 +38,8 @@ fn run() -> Result<(), String> {
             Ok(session)
         })
         .map_err(|e| {
-            let text = lang.t(
-                "PoofPC could not create its session folder.",
-                "PoofPC no pudo crear la carpeta de su sesión.",
-            );
-            format!("{text}\n{e}")
+            let text = "PoofPC could not create its session folder.";
+            format!("{text}\n{}", messages::io_error(&e))
         })?;
     let machine = shell::Machine {
         root: session.files().to_owned(),
@@ -79,10 +74,7 @@ fn run() -> Result<(), String> {
     // finishes the deletion.
     let _ = session.close();
     result.map_err(|e| {
-        let text = lang.t(
-            "PoofPC could not open its window. It needs OpenGL 2.1 or newer.",
-            "PoofPC no pudo abrir su ventana. Necesita OpenGL 2.1 o posterior.",
-        );
+        let text = "PoofPC could not open its window. It needs OpenGL 2.1 or newer.";
         format!("{text}\n{e}")
     })
 }

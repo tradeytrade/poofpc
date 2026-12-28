@@ -1,7 +1,6 @@
 //! The terminal window.
 
 use crate::git::Progress;
-use crate::lang::Lang;
 use crate::shell::{self, Event, Machine, Shell, Style};
 use crate::tasks::{Task, Tasks};
 use crate::text_field;
@@ -36,14 +35,11 @@ pub struct Outcome {
 }
 
 impl Terminal {
-    pub fn new(lang: Lang) -> Self {
+    pub fn new() -> Self {
         let mut view = TextView::new(SCROLLBACK);
         view.push(
             Style::Dim,
-            lang.t(
-                "PoofPC terminal. Type help to see the commands.",
-                "Terminal de PoofPC. Escribe help para ver los comandos.",
-            ),
+            "PoofPC terminal. Type help to see the commands.",
         );
         Self {
             view,
@@ -80,7 +76,7 @@ impl Terminal {
     }
 
     /// Runs a line as if the user had typed it.
-    pub fn submit(&mut self, line: String, machine: &Machine, lang: Lang, tasks: &Tasks) {
+    pub fn submit(&mut self, line: String, machine: &Machine, tasks: &Tasks) {
         self.view
             .push(Style::Input, &format!("{}> {line}", self.cwd));
         self.view.scroll_to_end = true;
@@ -97,7 +93,6 @@ impl Terminal {
         let started = tasks.start(move |job, emit| {
             Shell {
                 machine: &machine,
-                lang,
                 job,
                 cwd,
                 emit,
@@ -147,17 +142,9 @@ impl Terminal {
         outcome
     }
 
-    pub fn show(
-        &mut self,
-        ui: &mut Ui,
-        id: Id,
-        active: bool,
-        machine: &Machine,
-        lang: Lang,
-        tasks: &Tasks,
-    ) {
+    pub fn show(&mut self, ui: &mut Ui, id: Id, active: bool, machine: &Machine, tasks: &Tasks) {
         if self.is_busy() {
-            self.show_progress(ui, lang);
+            self.show_progress(ui);
         }
         let input_id = id.with("input");
         if active {
@@ -169,15 +156,15 @@ impl Terminal {
         let had_selection = view.has_selection();
         let mut paste = false;
         let menu = |ui: &mut Ui| {
-            let button = egui::Button::new(lang.t("Paste", "Pegar"));
+            let button = egui::Button::new("Paste");
             if ui.add_enabled(!busy, button).clicked() {
                 paste = true;
                 ui.close();
             }
         };
-        view.show(ui, lang, menu, |ui| {
+        view.show(ui, menu, |ui| {
             if !busy {
-                submitted = self.show_input(ui, input_id, active, machine, lang, tasks);
+                submitted = self.show_input(ui, input_id, active, machine, tasks);
             }
         });
         if paste {
@@ -195,16 +182,16 @@ impl Terminal {
         self.view = view;
         if submitted {
             let line = std::mem::take(&mut self.input);
-            self.submit(line, machine, lang, tasks);
+            self.submit(line, machine, tasks);
         }
     }
 
-    fn show_progress(&mut self, ui: &mut Ui, lang: Lang) {
+    fn show_progress(&mut self, ui: &mut Ui) {
         egui::Panel::bottom(ui.scope_id().with("progress"))
             .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 6)))
             .show(ui, |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(lang.t("Cancel", "Cancelar")).clicked() {
+                    if ui.button("Cancel").clicked() {
                         self.cancel();
                     }
                     match &self.progress {
@@ -218,7 +205,7 @@ impl Terminal {
                             ui.with_layout(
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    ui.weak(lang.t("Working…", "Trabajando…"));
+                                    ui.weak("Working…");
                                 },
                             );
                         }
@@ -253,7 +240,6 @@ impl Terminal {
         id: Id,
         active: bool,
         machine: &Machine,
-        lang: Lang,
         tasks: &Tasks,
     ) -> bool {
         let mut submitted = false;
@@ -289,7 +275,7 @@ impl Terminal {
             if listening && ui.input_mut(|i| i.consume_key(paste, Key::V)) {
                 text_field::request_paste(ui.ctx());
             }
-            let response = text_field::show(ui, lang, id, &mut self.input, |ui, edit| {
+            let response = text_field::show(ui, id, &mut self.input, |ui, edit| {
                 let edit = edit
                     .font(font)
                     .frame(egui::Frame::NONE)
@@ -341,7 +327,7 @@ mod tests {
 
     #[test]
     fn history_moves_both_ways_and_ends_with_an_empty_line() {
-        let mut t = Terminal::new(Lang::En);
+        let mut t = Terminal::new();
         t.history = vec!["one".into(), "two".into()];
         let mut step = |by| {
             t.recall(by);
