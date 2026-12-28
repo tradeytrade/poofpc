@@ -116,6 +116,7 @@ fn helper_browser() {
             ("go", address) => browser.go(address.to_owned()),
             ("clear", _) => browser.clear_data(),
             ("leave", _) => browser.leave(),
+            ("hurry", _) => browser.patience = Duration::ZERO,
             ("cover", _) => covered = true,
             ("uncover", _) => covered = false,
             ("cancel", _) => browser.downloads[0].download.cancel(),
@@ -777,6 +778,23 @@ fn a_linked_downloads_folder_is_refused() {
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
     browser.close();
     assert!(outside.is_dir());
+}
+
+/// On a slow PC the picture takes longer than the page may stay above a menu.
+#[test]
+fn a_late_picture_of_a_covered_page_still_arrives() {
+    open_browser!(_tmp, root, site, requests, browser);
+    browser.order(&format!("go {site}/start"));
+    report(&requests, "/start");
+    browser.wait("the page", |s| {
+        s.contains("/start |") && s.contains("| live |")
+    });
+    browser.order("hurry");
+    browser.order("cover");
+    browser.wait("the picture", |s| s.contains("| picture |"));
+    browser.order("uncover");
+    browser.wait("the page", |s| s.contains("| live |"));
+    browser.close();
 }
 
 #[test]

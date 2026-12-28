@@ -20,6 +20,9 @@ const KEPT: &str = "Cookies and history are kept until you close PoofPC.";
 /// How long the page may stay above a menu while its picture is being taken.
 const PATIENCE: Duration = Duration::from_millis(250);
 
+/// When a picture is given up.
+const LATEST_PICTURE: Duration = Duration::from_secs(10);
+
 /// One for the whole app. It outlives its window, so that cookies survive closing the window.
 pub struct Browser {
     /// The window that the engine draws in. There is none in tests.
@@ -37,6 +40,8 @@ pub struct Browser {
     /// Where the page belongs in this frame, if it is visible.
     place: Option<Rect>,
     cover: Cover,
+    /// How long the page may stay above a menu while its picture is being taken.
+    patience: Duration,
     picture: Option<egui::TextureHandle>,
     /// The page has the keyboard, or gets it back when PoofPC returns to the front.
     page_has_focus: bool,
@@ -152,6 +157,7 @@ impl Browser {
             choosing: None,
             place: None,
             cover: Cover::None,
+            patience: PATIENCE,
             picture: None,
             page_has_focus: false,
             was_focused: true,
@@ -573,10 +579,17 @@ impl Browser {
                 engine.place(Some(pixels));
                 engine.capture();
                 self.cover = Cover::Freezing(Instant::now());
-                ctx.request_repaint_after(PATIENCE);
+                ctx.request_repaint_after(self.patience);
             }
-            Cover::Freezing(since) if since.elapsed() < PATIENCE => {
-                ctx.request_repaint_after(PATIENCE - since.elapsed());
+            Cover::Freezing(since) if since.elapsed() < self.patience => {
+                ctx.request_repaint_after(self.patience - since.elapsed());
+            }
+            // A hidden page never finishes its picture, so it waits for it outside the window.
+            Cover::Freezing(since) if since.elapsed() < LATEST_PICTURE => {
+                let [left, top, right, bottom] = pixels;
+                engine.place(Some([left - right - 1, top, -1, bottom]));
+                engine.unfocus();
+                ctx.request_repaint_after(LATEST_PICTURE - since.elapsed());
             }
             _ => {
                 self.cover = Cover::Frozen;
