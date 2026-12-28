@@ -32,6 +32,7 @@ fn helper_pnpm() {
     };
     // Like the app: only the running command keeps its job open.
     let mut running = Weak::<Job>::new();
+    let mut cwd = VPath::default().join("project").unwrap();
     let cancel = |running: &Weak<Job>| {
         if let Some(job) = running.upgrade() {
             job.cancel();
@@ -42,9 +43,8 @@ fn helper_pnpm() {
             ("run", line) => {
                 let job = Arc::new(Job::new().unwrap());
                 running = Arc::downgrade(&job);
-                let (machine, line) = (machine.clone(), line.to_owned());
+                let (machine, line, cwd) = (machine.clone(), line.to_owned(), cwd.clone());
                 std::thread::spawn(move || {
-                    let cwd = VPath::default().join("project").unwrap();
                     let emit = &mut |event| match event {
                         Event::Line(style, text) => println!("LINE {style:?} {text}"),
                         Event::Server(address) => println!("SERVER {address}"),
@@ -61,6 +61,7 @@ fn helper_pnpm() {
                     println!("DONE");
                 });
             }
+            ("cd", folder) => cwd = VPath::default().join(folder).unwrap(),
             ("stop", _) => cancel(&running),
             ("ids", _) => {
                 let ids: Vec<_> = family_ids().iter().map(u32::to_string).collect();
@@ -216,6 +217,14 @@ impl Pc {
             .collect();
         names.sort();
         assert_eq!(names, ["PoofPC", "outside"], "nothing appeared next to it");
+    }
+}
+
+impl Pc {
+    /// The hard link in the session shared this attribute.
+    fn assert_still_read_only(&self) {
+        let linked = fs::metadata(self.outside.join("linked.txt")).unwrap();
+        assert!(linked.permissions().readonly());
     }
 }
 
@@ -388,6 +397,7 @@ fn closing_with_a_server_running_deletes_the_session_and_nothing_else() {
     }
     assert!(fetch(&address).is_err());
     pc.assert_outside_intact();
+    pc.assert_still_read_only();
 }
 
 #[test]
@@ -412,6 +422,7 @@ fn a_killed_app_takes_the_server_with_it_and_the_next_start_deletes_the_session(
     assert_eq!(report, deleted);
     assert_eq!(fs::read_dir(&pc.root).unwrap().count(), 0);
     pc.assert_outside_intact();
+    pc.assert_still_read_only();
 }
 
 #[test]
@@ -448,6 +459,72 @@ fn nothing_above_the_session_counts_as_part_of_the_project() {
         .collect();
     names.sort();
     assert_eq!(names, ["package.json", "pnpm-workspace.yaml", "sessions"]);
+}
+
+/// A repository with its own `pnpm-workspace.yaml` works from every folder, and the one above the
+/// session still does not count.
+#[test]
+fn a_monorepo_uses_its_own_workspace_from_its_root_and_from_a_subfolder() {
+    for start in [
+        r"project",
+        r"project\packages\app",
+        r"project\packages\app\src",
+    ] {
+        let mut pc = Pc::new();
+        let above = pc.tmp.path().join("PoofPC");
+        fs::write(above.join("pnpm-workspace.yaml"), "packages: ['**']").unwrap();
+        let project = pc.project(
+            r#""where": "echo ROOT""#,
+            &[("pnpm-workspace.yaml", "packages: ['packages/*']\n")],
+        );
+        let (app, tool) = (
+            project.join(r"packages\app"),
+            project.join(r"packages\tool"),
+        );
+        fs::create_dir_all(app.join("src")).unwrap();
+        fs::create_dir_all(&tool).unwrap();
+        let package = r#"{"name": "app", "dependencies": {"tool": "workspace:*"},
+            "scripts": {"where": "node -p require('tool')"}}"#;
+        fs::write(app.join("package.json"), package).unwrap();
+        fs::write(
+            tool.join("package.json"),
+            r#"{"name": "tool", "version": "1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(tool.join("index.js"), "module.exports = 'FROM THE TOOL'").unwrap();
+
+        pc.order(&format!("cd {start}"));
+        let lines = pc.run("pnpm install");
+        assert!(!lines.iter().any(|l| l.contains("LINE Error")), "{lines:?}");
+        assert!(
+            project.join("pnpm-lock.yaml").exists(),
+            "{start}: {lines:?}"
+        );
+        assert!(!app.join("pnpm-lock.yaml").exists(), "one lockfile for all");
+        let link = fs::symlink_metadata(app.join(r"node_modules\tool")).unwrap();
+        assert!(
+            crate::vpath::is_reparse_point(&link),
+            "{start}: the sibling is linked"
+        );
+
+        let want = if start == "project" {
+            "ROOT"
+        } else {
+            "FROM THE TOOL"
+        };
+        let lines = pc.run("pnpm run where");
+        assert!(
+            lines.contains(&format!("LINE Normal {want}")),
+            "{start}: {lines:?}"
+        );
+        pc.close();
+        pc.assert_outside_intact();
+        assert_eq!(
+            fs::read_dir(&above).unwrap().count(),
+            2,
+            "nothing new above"
+        );
+    }
 }
 
 #[test]

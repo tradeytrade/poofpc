@@ -540,6 +540,26 @@ mod tests {
         assert!(!p.exists());
     }
 
+    #[test]
+    fn deleting_a_read_only_hard_link_leaves_the_outside_file_read_only() {
+        let f = fixture();
+        let outside = f.outside.join("canary.txt");
+        let mut perm = fs::metadata(&outside).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(&outside, perm).unwrap();
+        fs::create_dir(f.root.join("package")).unwrap();
+        for (link, target, what) in [
+            ("linked.txt", "linked.txt", Delete::File),
+            (r"package\linked.txt", "package", Delete::Any),
+        ] {
+            fs::hard_link(&outside, f.root.join(link)).unwrap();
+            delete(&f.root, &v(target), what).unwrap();
+            assert!(!f.root.join(target).exists());
+            assert!(fs::metadata(&outside).unwrap().permissions().readonly());
+        }
+        f.assert_outside_intact();
+    }
+
     static GO: AtomicBool = AtomicBool::new(false);
 
     #[test]

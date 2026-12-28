@@ -404,6 +404,31 @@ pub mod tests {
         assert!(!dir.exists());
     }
 
+    /// All hard links to a file share its attributes, so clearing them here would change a file of
+    /// the user.
+    #[test]
+    fn deleting_a_read_only_hard_link_leaves_the_attributes_of_the_outside_file() {
+        use std::os::windows::fs::MetadataExt;
+        let f = fixture();
+        let s = Session::create(&f.root).unwrap();
+        let outside = f.outside.join("canary.txt");
+        read_only(&outside);
+        let before = fs::metadata(&outside).unwrap().file_attributes();
+        fs::create_dir_all(s.files().join("package")).unwrap();
+        for link in [
+            s.files().join(r"package\linked.txt"),
+            s.browser().join("linked.txt"),
+        ] {
+            fs::hard_link(&outside, link).unwrap();
+        }
+        s.close().unwrap();
+        assert_eq!(fs::read_dir(&f.root).unwrap().count(), 0);
+        let after = fs::metadata(&outside).unwrap();
+        assert!(after.permissions().readonly());
+        assert_eq!(after.file_attributes(), before);
+        f.assert_outside_intact();
+    }
+
     fn read_only(p: &Path) {
         let mut perm = fs::metadata(p).unwrap().permissions();
         perm.set_readonly(true);
