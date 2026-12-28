@@ -545,7 +545,7 @@ fn network_an_installed_project_stays_inside_and_is_deleted_whole() {
     let mut pc = Pc::new();
     let project = pc.project(r#""show": "semver 1.2.3""#, &[]);
     let package = r#"{"name": "x", "private": true, "packageManager": "pnpm@9.0.0",
-        "scripts": {"show": "semver 1.2.3"},
+        "scripts": {"show": "semver 1.2.3", "which": "pnpm --version"},
         "dependencies": {"semver": "7.6.0", "esbuild": "0.25.0"}}"#;
     fs::write(project.join("package.json"), package).unwrap();
     let store = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("pnpm");
@@ -561,12 +561,20 @@ fn network_an_installed_project_stays_inside_and_is_deleted_whole() {
         before,
         "the user's own store is not used"
     );
-    assert!(pc.session.join(r"files\.pnpm\store").is_dir());
+    // pnpm 10 and older put it in the home folder.
+    let stores = [r"files\.pnpm\store", r"files\.pnpm\home\store"];
+    assert!(stores.iter().any(|s| pc.session.join(s).is_dir()));
     let link = fs::symlink_metadata(project.join(r"node_modules\semver")).unwrap();
     assert!(crate::vpath::is_reparse_point(&link), "pnpm uses junctions");
     let lines = pc.run("pnpm run show");
     assert!(
         lines.contains(&"LINE Normal 1.2.3".to_owned()),
+        "{lines:#?}"
+    );
+    // The project asks for another version, which must not be downloaded.
+    let lines = pc.run("pnpm run which");
+    assert!(
+        !lines.iter().any(|l| l == "LINE Normal 9.0.0"),
         "{lines:#?}"
     );
     pc.link_outside(&project);

@@ -155,8 +155,17 @@ const FOLDERS: &[&str] = &[
     TEMP,
     r".pnpm\home\AppData",
     r".pnpm\home\AppData\Local",
+    r".pnpm\home\AppData\Local\pnpm",
+    r".pnpm\home\AppData\Local\pnpm\config",
     r".pnpm\home\AppData\Roaming",
 ];
+
+/// The settings file of pnpm 10 and older. They hide a variable with this setting from the scripts
+/// they run, so a pnpm started by a script would download the version that the project asks for.
+const OLD_SETTINGS: (&str, &str) = (
+    r".pnpm\home\AppData\Local\pnpm\config\rc",
+    "manage-package-manager-versions=false\n",
+);
 
 /// pnpm with an environment built from nothing, so it gets no tokens, settings or folders of the
 /// user. pnpm itself never downloads another pnpm or Node.
@@ -213,7 +222,6 @@ fn command(pnpm: &Pnpm, git: Option<&Path>, root: &Path, top: &VPath) -> io::Res
         .env("pnpm_config_cache_dir", inside(r".pnpm\cache"))
         .env("pnpm_config_state_dir", inside(r".pnpm\state"))
         .env("pnpm_config_pm_on_fail", "ignore")
-        .env("pnpm_config_manage_package_manager_versions", "false")
         .env("pnpm_config_runtime_on_fail", "ignore")
         .env("pnpm_config_update_notifier", "false")
         // Build scripts of dependencies stay blocked, but that does not make the install fail.
@@ -279,6 +287,9 @@ pub fn run(
             fsops::create_folder(root, &folder)?;
         }
     }
+    let (file, text) = OLD_SETTINGS;
+    let file = VPath::default().join(file).map_err(FsError::Path)?;
+    fsops::write(root, &file, text, false)?;
     let mut cmd = command(&pnpm, git, root, &top)?;
     let folder = vpath::resolve(root, cwd).map_err(FsError::Path)?;
     cmd.args(args).current_dir(plain(&folder));

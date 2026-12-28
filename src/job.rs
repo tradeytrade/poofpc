@@ -7,8 +7,8 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::{ChildExt, CommandExt};
 use std::process::{Child, Command};
 use std::ptr::null;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::System::JobObjects::*;
@@ -90,6 +90,10 @@ impl Job {
     /// Kills every process in the job. Termination is asynchronous: wait on the `Child` if needed.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        let mut ending = ENDING.lock().unwrap();
+        ending.retain(|_, process| !has_ended(process));
+        let processes = self.others(&ending);
+        ending.extend(processes);
         // SAFETY: the job handle is valid.
         unsafe { TerminateJobObject(self.handle.as_raw_handle(), 1) };
     }
@@ -102,6 +106,15 @@ impl Job {
 /// This process and everything it starts from then on. It must never be dropped: closing a job ends
 /// its processes, and this one is in it. Windows closes it when the app ends, even after a crash.
 static FAMILY: OnceLock<Job> = OnceLock::new();
+
+/// Processes of cancelled jobs. They leave their job a little before they have really ended, so
+/// `end_family` could not find them any more.
+static ENDING: LazyLock<Mutex<HashMap<u32, OwnedHandle>>> = LazyLock::new(Mutex::default);
+
+fn has_ended(process: &OwnedHandle) -> bool {
+    // SAFETY: the handle is valid and may be waited on.
+    unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+}
 
 /// Ties every process started from now on to the life of this one, however it is started.
 pub fn found_family() -> io::Result<()> {
@@ -118,23 +131,17 @@ pub fn found_family() -> io::Result<()> {
     Ok(())
 }
 
-/// Waits until the rest of the family has exited and ends whatever is left after `patience`.
+/// Waits until the rest of the family and all cancelled processes have exited and ends whatever is left after `patience`.
 /// Returns whether all of it is gone.
 pub fn end_family(patience: Duration) -> bool {
-    let Some(family) = FAMILY.get() else {
-        return true;
-    };
     let start = Instant::now();
-    // Handles are kept, because a process leaves the job a little before it has really ended.
-    let mut known = HashMap::new();
+    let mut known = std::mem::take(&mut *ENDING.lock().unwrap());
     loop {
-        for (id, process) in family.others(&known) {
-            known.insert(id, process);
+        if let Some(family) = FAMILY.get() {
+            let processes = family.others(&known);
+            known.extend(processes);
         }
-        known.retain(|_, process: &mut OwnedHandle| {
-            // SAFETY: the handle is valid and may be waited on.
-            unsafe { WaitForSingleObject(process.as_raw_handle(), 0) != WAIT_OBJECT_0 }
-        });
+        known.retain(|_, process| !has_ended(process));
         if known.is_empty() {
             return true;
         }
@@ -245,6 +252,17 @@ pub mod tests {
         assert!(end_family(Duration::ZERO), "there is no family yet");
         found_family().unwrap();
         found_family().unwrap();
+        if task == "cancel" {
+            for _ in 0..200 {
+                let job = Job::new().unwrap();
+                let mut child = job.spawn(&mut sleeper()).unwrap();
+                job.cancel();
+                assert!(end_family(Duration::from_secs(5)));
+                assert!(child.try_wait().unwrap().is_some(), "still ending");
+            }
+            println!("ENDED");
+            return;
+        }
         let mut child = sleeper().spawn().unwrap();
         assert_eq!(family_ids(), [child.id()]);
         println!("\nCHILD {}", child.id());
@@ -289,6 +307,13 @@ pub mod tests {
     fn ending_the_family_spares_the_process_itself() {
         let (mut parent, mut lines) = family("end");
         child_id(&mut lines);
+        assert!(lines.any(|l| l == "ENDED"));
+        assert!(parent.wait().unwrap().success());
+    }
+
+    #[test]
+    fn processes_of_a_cancelled_job_are_waited_for_until_they_have_ended() {
+        let (mut parent, mut lines) = family("cancel");
         assert!(lines.any(|l| l == "ENDED"));
         assert!(parent.wait().unwrap().success());
     }
