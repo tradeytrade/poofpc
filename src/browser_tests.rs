@@ -74,31 +74,28 @@ fn helper_browser() {
     let mut opened = false;
     let mut announced = false;
     let mut covered = false;
+    // How many more browsers start outside the family, and the last one that did.
+    let mut escapes = 0;
+    let mut outsiders: Vec<u32> = Vec::new();
+    let started = Instant::now();
     loop {
+        // Otherwise a test that waits for a line that never comes would never end.
+        assert!(started.elapsed() < Duration::from_secs(90), "too slow");
         handle_messages();
         std::thread::sleep(Duration::from_millis(15));
         frame(&ctx, &mut browser, &machine, &tasks, covered);
+        let mut ending = job::tests::ending_ids();
+        ending.sort_unstable();
+        if !ending.is_empty() && !outsiders.iter().any(|id| ending.contains(id)) {
+            println!("OUTSIDE {}", ending.len());
+            outsiders = ending;
+            escapes -= 1;
+            job::tests::let_out(escapes > 0);
+        }
         if let Some(e) = browser.engine.as_ref().filter(|_| !announced) {
             announced = e.is_ready() || e.failure().is_some();
             if e.is_ready() {
                 let ids: Vec<_> = family_ids().iter().map(u32::to_string).collect();
-                if ids.is_empty() {
-                    // Never right. This tells a crash from processes that are not in the family.
-                    println!(
-                        "ORIGIN {}",
-                        origin(browser.engine.as_ref().unwrap().process())
-                    );
-                    let before = job::tests::describe_family();
-                    let end = Instant::now() + Duration::from_secs(3);
-                    while Instant::now() < end {
-                        handle_messages();
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    let failure = browser.engine.as_ref().unwrap().failure();
-                    let after = job::tests::describe_family();
-                    println!("FAILED ready without processes: {before}; {failure:?}; {after}");
-                    return;
-                }
                 println!("READY {}", ids.join(" "));
             } else if let Some(failure) = e.failure() {
                 println!("FAILED {failure:?} {}", family_ids().len());
@@ -111,6 +108,10 @@ fn helper_browser() {
             ("open", _) => {
                 browser.open(&ctx);
                 opened = true;
+            }
+            ("escape", times) => {
+                escapes = times.parse().unwrap();
+                job::tests::let_out(true);
             }
             ("go", address) => browser.go(address.to_owned()),
             ("clear", _) => browser.clear_data(),
@@ -140,7 +141,7 @@ fn helper_browser() {
             ("close", when) => {
                 if when == "while starting" {
                     browser.open(&ctx);
-                    while family_ids().is_empty() {
+                    while family_ids().is_empty() && escapes == 0 {
                         handle_messages();
                     }
                     let starting = browser.engine.as_ref().unwrap();
@@ -151,6 +152,9 @@ fn helper_browser() {
                 tasks.cancel_all();
                 browser.close();
                 processes.extend(family_ids().into_iter().map(watch));
+                let outside = job::tests::ending_ids();
+                assert!(!outside.is_empty() || when != "while starting" || escapes == 0);
+                processes.extend(outside.into_iter().map(watch));
                 let start = Instant::now();
                 let patience = Duration::from_secs(10);
                 let gone = job::end_family(patience);
@@ -163,20 +167,6 @@ fn helper_browser() {
             _ => panic!("unknown order {order}"),
         }
     }
-}
-
-/// Every browser process on this PC with its parent, to find out where `id` comes from.
-fn origin(id: Option<u32>) -> String {
-    let script = "$all = Get-CimInstance Win32_Process; \
-        $all | ? Name -like 'msedge*' | % { $p = $_.ParentProcessId; \
-        $parent = $all | ? ProcessId -eq $p; \
-        \"$($_.ProcessId) from $p $($parent.Name) at $($_.CreationDate.ToString('HH:mm:ss.fff')) \" + \
-        \"session $($_.SessionId): $($_.CommandLine)\" } | Out-String -Width 4000";
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-Command", script])
-        .output();
-    let output = String::from_utf8_lossy(&output.unwrap().stdout).replace(['\r', '\n'], " ## ");
-    format!("{id:?}: {output}")
 }
 
 /// One frame of an app that consists of the browser window, and maybe something above it.
@@ -245,9 +235,6 @@ impl Helper {
         let line = self.lines.find_map(|l| {
             let other = ["READY ", "FAILED "].contains(&what)
                 && (l.starts_with("READY ") || l.starts_with("FAILED "));
-            if l.starts_with("ORIGIN ") {
-                eprintln!("{l}");
-            }
             let heard = l.strip_prefix(what).map(str::to_owned);
             assert!(heard.is_some() || !other, "expected {what}, got {l}");
             heard
@@ -529,6 +516,51 @@ fn a_linked_data_folder_is_refused_before_anything_starts() {
     browser.close();
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
     assert!(outside.exists());
+}
+
+/// WebView2 can let Windows Explorer start the browser. It must not be used then.
+#[test]
+fn a_browser_outside_the_family_is_replaced() {
+    if !has_runtime() {
+        return;
+    }
+    let (_tmp, root) = root();
+    let (site, requests) = website();
+    let mut browser = Helper::new(&root);
+    browser.order("escape 1");
+    browser.order("open");
+    browser.order(&format!("go {site}/start"));
+    assert_ne!(browser.hear("OUTSIDE "), "0");
+    assert!(
+        !browser.hear("READY ").is_empty(),
+        "it should be in the family"
+    );
+    report(&requests, "/start");
+    browser.close();
+}
+
+#[test]
+fn a_browser_that_always_starts_outside_is_not_used_and_ends() {
+    if !has_runtime() {
+        return;
+    }
+    let (_tmp, root) = root();
+    let mut browser = Helper::new(&root);
+    browser.order("escape 9");
+    browser.order("open");
+    assert_eq!(browser.hear("FAILED "), "Outside 0");
+    browser.close();
+}
+
+#[test]
+fn closing_while_a_browser_starts_outside_waits_for_it() {
+    if !has_runtime() {
+        return;
+    }
+    let (_tmp, root) = root();
+    let mut browser = Helper::new(&root);
+    browser.order("escape 9");
+    browser.close_with("close while starting");
 }
 
 /// Links that a page could never create, but another program could.

@@ -236,6 +236,7 @@ impl Browser {
         let Some(engine) = &self.engine else {
             return outcome;
         };
+        engine.update();
         for event in engine.events() {
             match event {
                 Event::Ready => {
@@ -528,6 +529,7 @@ impl Browser {
             Failure::Unsafe => {
                 "The browser cannot keep its data inside this session, so it does not start."
             }
+            Failure::Outside => "The browser did not start as a part of PoofPC. Try again.",
             Failure::Crashed => "The browser stopped unexpectedly.",
             Failure::Other(e) => &format!("The browser could not start ({e})."),
         };

@@ -14,8 +14,8 @@ use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess, OpenProcess,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, ResumeThread,
-    TerminateProcess, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, ResumeThread, TerminateProcess, WaitForSingleObject,
 };
 
 /// One piece of background work: the child processes it starts and its cancel flag.
@@ -107,8 +107,8 @@ impl Job {
 /// its processes, and this one is in it. Windows closes it when the app ends, even after a crash.
 static FAMILY: OnceLock<Job> = OnceLock::new();
 
-/// Processes of cancelled jobs. They leave their job a little before they have really ended, so
-/// `end_family` could not find them any more.
+/// Processes that `end_family` could not find: those of cancelled jobs, which leave their job a
+/// little before they have really ended, and those that never were in the family.
 static ENDING: LazyLock<Mutex<HashMap<u32, OwnedHandle>>> = LazyLock::new(Mutex::default);
 
 fn has_ended(process: &OwnedHandle) -> bool {
@@ -131,8 +131,48 @@ pub fn found_family() -> io::Result<()> {
     Ok(())
 }
 
-/// Waits until the rest of the family and all cancelled processes have exited and ends whatever is left after `patience`.
-/// Returns whether all of it is gone.
+/// Whether the process belongs to the family.
+pub fn is_family(id: u32) -> bool {
+    FAMILY.get().is_some_and(|family| family.contains(id))
+}
+
+/// Makes `end_family` also take care of a process of the browser that is not in the family. The
+/// browser itself must have just reported `id`, so that it cannot belong to a stranger.
+pub fn expect_end(id: u32) {
+    if let Some(process) = open_process(id).filter(is_browser) {
+        ENDING.lock().unwrap().insert(id, process);
+    }
+}
+
+/// Whether all cancelled and expected processes have ended.
+pub fn all_ended() -> bool {
+    let mut ending = ENDING.lock().unwrap();
+    ending.retain(|_, process| !has_ended(process));
+    ending.is_empty()
+}
+
+fn is_browser(process: &OwnedHandle) -> bool {
+    let mut path = [0u16; 1024];
+    let mut length = path.len() as u32;
+    // SAFETY: the handle is valid, and the pointer and length describe `path`.
+    let found = check(unsafe {
+        QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut length)
+    });
+    let path = String::from_utf16_lossy(&path[..length as usize]).to_lowercase();
+    found.is_ok() && path.ends_with(r"\msedgewebview2.exe")
+}
+
+fn open_process(id: u32) -> Option<OwnedHandle> {
+    let access = PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
+    // SAFETY: a null result is handled; otherwise nothing else owns the handle.
+    unsafe {
+        let raw = OpenProcess(access, 0, id);
+        (!raw.is_null()).then(|| OwnedHandle::from_raw_handle(raw))
+    }
+}
+
+/// Waits until the rest of the family and all cancelled and expected processes have exited, and
+/// ends whatever is left after `patience`. Returns whether all of it is gone.
 pub fn end_family(patience: Duration) -> bool {
     let start = Instant::now();
     let mut known = std::mem::take(&mut *ENDING.lock().unwrap());
@@ -193,12 +233,7 @@ impl Job {
 
     /// Nothing if the process has ended, even if its id already belongs to a stranger.
     fn open_member(&self, id: u32) -> Option<OwnedHandle> {
-        let access = PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
-        // SAFETY: a null result is handled; otherwise nothing else owns the handle.
-        let process = unsafe {
-            let raw = OpenProcess(access, 0, id);
-            (!raw.is_null()).then(|| OwnedHandle::from_raw_handle(raw))
-        }?;
+        let process = open_process(id)?;
         let mut member = 0;
         // SAFETY: both handles are valid and `member` outlives the call.
         let asked = check(unsafe {
@@ -228,27 +263,30 @@ pub mod tests {
             .collect()
     }
 
-    /// What Windows answers about the family, to explain a list that is unexpectedly empty.
-    pub fn describe_family() -> String {
-        let family = FAMILY.get().unwrap();
-        let mut list = [0usize; 65];
-        // SAFETY: the job handle is valid, and the pointer and size describe `list`.
-        let asked = check(unsafe {
-            QueryInformationJobObject(
-                family.handle.as_raw_handle(),
-                JobObjectBasicProcessIdList,
-                list.as_mut_ptr().cast(),
-                size_of_val(&list) as u32,
-                std::ptr::null_mut(),
+    /// The ids of the processes that are expected to end.
+    pub fn ending_ids() -> Vec<u32> {
+        ENDING.lock().unwrap().keys().copied().collect()
+    }
+
+    /// Whether new processes start outside the family, as when Windows Explorer starts them.
+    pub fn let_out(out: bool) {
+        found_family().unwrap();
+        // SAFETY: an all-zero value is valid for this plain C struct.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if out {
+            info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+        }
+        // SAFETY: the job handle is valid, and the pointer and size describe `info`.
+        check(unsafe {
+            SetInformationJobObject(
+                FAMILY.get().unwrap().handle.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             )
-        });
-        let ids = list[1..].iter().filter(|id| **id != 0);
-        let members: Vec<_> = ids.map(|id| (*id, family.contains(*id as u32))).collect();
-        format!(
-            "{asked:?}, counts {:x}, members {members:?}, this is {}",
-            list[0],
-            std::process::id()
-        )
+        })
+        .unwrap();
     }
 
     /// A handle that only allows waiting for the process.

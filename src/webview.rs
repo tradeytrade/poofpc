@@ -35,8 +35,15 @@ pub const HOME: &str = "about:blank";
 
 pub struct Engine(Rc<Shared>);
 
+/// How often a browser that started outside the family is replaced before giving up.
+const REPLACEMENTS: u32 = 2;
+
 struct Shared {
     parent: HWND,
+    data: PathBuf,
+    replacements: Cell<u32>,
+    /// Since when a browser that started outside the family has been ending.
+    leaving: Cell<Option<Instant>>,
     /// Asks for a call from the UI thread within the given time.
     wake: Box<dyn Fn(Duration)>,
     state: RefCell<State>,
@@ -57,6 +64,8 @@ pub enum Failure {
     Missing,
     /// Its data would not have stayed inside the session.
     Unsafe,
+    /// Its processes would not have ended with PoofPC.
+    Outside,
     /// The engine ended unexpectedly.
     Crashed,
     Other(String),
@@ -131,15 +140,33 @@ impl Engine {
     pub fn start(parent: isize, data: &Path, wake: impl Fn(Duration) + 'static) -> Self {
         let engine = Engine(Rc::new(Shared {
             parent: HWND(parent as *mut _),
+            data: data.to_owned(),
+            replacements: Cell::new(0),
+            leaving: Cell::new(None),
             wake: Box::new(wake),
             state: RefCell::new(State::Starting),
             events: RefCell::default(),
             loading: Cell::new(false),
         }));
-        if let Err(failure) = engine.0.begin(data) {
-            engine.0.finish(Err(failure));
-        }
+        engine.0.start();
         engine
+    }
+
+    /// Starts again once a browser that was not in the family has ended. To be called often.
+    pub fn update(&self) {
+        let Some(since) = self.0.leaving.get() else {
+            return;
+        };
+        if job::all_ended() {
+            self.0.leaving.set(None);
+            self.0.start();
+        } else if since.elapsed() > Duration::from_secs(10) {
+            // `job::end_family` still takes care of it.
+            self.0.leaving.set(None);
+            self.0.finish(Err(Failure::Outside));
+        } else {
+            (self.0.wake)(Duration::from_millis(20));
+        }
     }
 
     pub fn failure(&self) -> Option<Failure> {
@@ -151,15 +178,6 @@ impl Engine {
 
     pub fn is_ready(&self) -> bool {
         matches!(&*self.0.state.borrow(), State::Ready(_))
-    }
-
-    /// The main process of the browser. It starts all the others.
-    #[cfg(test)]
-    pub fn process(&self) -> Option<u32> {
-        let mut id = 0;
-        // SAFETY: a plain getter whose result outlives the call.
-        self.view(|v| unsafe { v.page.BrowserProcessId(&mut id) })?;
-        Some(id)
     }
 
     pub fn events(&self) -> Vec<Event> {
@@ -313,8 +331,10 @@ impl Engine {
     /// Closes the page and asks the engine's processes to exit. `job::end_family` waits for them.
     pub fn close(self) {
         // An engine that is still starting would go on starting processes, so let it finish first.
-        let end = Instant::now() + Duration::from_secs(5);
-        while matches!(&*self.0.state.borrow(), State::Starting) && Instant::now() < end {
+        let end = Instant::now() + Duration::from_secs(15);
+        let starting =
+            || self.0.leaving.get().is_none() && matches!(&*self.0.state.borrow(), State::Starting);
+        while starting() && Instant::now() < end {
             handle_messages();
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -331,6 +351,12 @@ impl Shared {
     fn note(&self, event: Event) {
         self.events.borrow_mut().push(event);
         (self.wake)(Duration::ZERO);
+    }
+
+    fn start(self: &Rc<Self>) {
+        if let Err(failure) = self.begin(&self.data) {
+            self.finish(Err(failure));
+        }
     }
 
     fn begin(self: &Rc<Self>, data: &Path) -> std::result::Result<(), Failure> {
@@ -398,7 +424,12 @@ impl Shared {
             move |result, controller| {
                 let controller = result.and(controller.ok_or_else(windows::core::Error::empty));
                 let view = controller.and_then(|c| View::new(c, &shared));
-                shared.finish(view.map_err(Failure::from));
+                match view {
+                    // When a start takes long, WebView2 lets Windows Explorer start the browser. It
+                    // would outlive a crash of PoofPC, and closing would not wait for it.
+                    Ok(view) if !view.is_family() => shared.replace(&view),
+                    view => shared.finish(view.map_err(Failure::from)),
+                }
                 Ok(())
             },
         ));
@@ -406,6 +437,21 @@ impl Shared {
         if let Err(e) = unsafe { from.CreateCoreWebView2Controller(self.parent, &created) } {
             self.finish(Err(e.into()));
         }
+    }
+
+    /// Ends a browser that is not in the family. `update` starts the next one.
+    fn replace(&self, view: &View) {
+        for id in view.processes() {
+            job::expect_end(id);
+        }
+        // SAFETY: called on the thread that created the controller.
+        let _ = unsafe { view.controller.Close() };
+        if self.replacements.get() == REPLACEMENTS {
+            return self.finish(Err(Failure::Outside));
+        }
+        self.replacements.set(self.replacements.get() + 1);
+        self.leaving.set(Some(Instant::now()));
+        (self.wake)(Duration::ZERO);
     }
 
     fn finish(&self, result: std::result::Result<View, Failure>) {
@@ -438,6 +484,39 @@ impl View {
         view.block_addresses(shared)?;
         view.listen(shared)?;
         Ok(view)
+    }
+
+    /// The main process of the browser, which starts all the others.
+    fn process(&self) -> Option<u32> {
+        let mut id = 0;
+        // SAFETY: a plain getter whose result outlives the call.
+        unsafe { self.page.BrowserProcessId(&mut id) }.ok()?;
+        Some(id)
+    }
+
+    fn is_family(&self) -> bool {
+        self.process().is_some_and(job::is_family)
+    }
+
+    /// All processes of the browser.
+    fn processes(&self) -> Vec<u32> {
+        // SAFETY: plain getters whose results outlive the calls.
+        let others = || unsafe {
+            let from = self.page.cast::<ICoreWebView2_2>()?.Environment()?;
+            let infos = from
+                .cast::<ICoreWebView2Environment8>()?
+                .GetProcessInfos()?;
+            let (mut count, mut ids) = (0, Vec::new());
+            infos.Count(&mut count)?;
+            for i in 0..count {
+                let mut id = 0;
+                infos.GetValueAtIndex(i)?.ProcessId(&mut id)?;
+                ids.push(id as u32);
+            }
+            Ok::<_, windows::core::Error>(ids)
+        };
+        let others = others().unwrap_or_default();
+        self.process().into_iter().chain(others).collect()
     }
 
     /// Turns off everything a throwaway browser must not do. An engine that refuses is not used.
