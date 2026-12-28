@@ -101,8 +101,9 @@ fn screenshots(app: &mut App, ctx: &egui::Context, dir: &Path, dev: &Dev) -> boo
     let left = Rect::from_min_size(pos2(128.0, 26.0), vec2(520.0, 440.0));
     let right = Rect::from_min_size(pos2(596.0, 200.0), vec2(560.0, 400.0));
     let wide = Rect::from_min_size(pos2(128.0, 26.0), vec2(700.0, 560.0));
-    let page = Rect::from_min_size(pos2(440.0, 120.0), vec2(716.0, 500.0));
-    let low = Rect::from_min_size(pos2(150.0, 400.0), vec2(560.0, 230.0));
+    // The page freezes while a window covers it, so `page` and `low` do not overlap.
+    let page = Rect::from_min_size(pos2(440.0, 20.0), vec2(716.0, 486.0));
+    let low = Rect::from_min_size(pos2(150.0, 514.0), vec2(1006.0, 152.0));
     match dev.stage {
         0 => {
             std::fs::create_dir_all(dir).expect("create the screenshot folder");
@@ -207,12 +208,13 @@ fn screenshots(app: &mut App, ctx: &egui::Context, dir: &Path, dev: &Dev) -> boo
         20 => {
             let ready = !app.is_busy(2) && waited(300);
             if ready {
-                let edit = "echo .react-flow { background: #ffe3d6 } >> src/index.css";
+                let edit = "echo body { --xy-background-color: teal } >> src/index.css";
                 app.run_in_terminal(2, edit);
             }
             ready
         }
         22 => {
+            assert!(!waited(20_000), "there was no picture of the page");
             let ready = app.browser.has_picture() && waited(300);
             if ready {
                 shot("live-edit");

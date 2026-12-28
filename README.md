@@ -62,13 +62,14 @@ or 11, 64-bit · nothing to install · no admin rights · no telemetry
    ```
 
    The page opens by itself in the PoofPC browser.
-3. Open a second terminal and change something. The page follows at once:
+3. Open a second terminal and change something:
 
    ```text
    cd vite-react-flow-template
-   echo .react-flow { background: #ffe3d6 } >> src/index.css
+   echo body { --xy-background-color: teal } >> src/index.css
    ```
 
+   The page follows at once. While another window covers it, it shows a still picture: click the page to bring it back.
 4. Press Ctrl+C in the first terminal to stop the server, or just close the window. Poof.
 
 Only do this with projects you trust: see [how pnpm runs](#how-pnpm-runs). Files, folders and the browser work without
@@ -125,13 +126,15 @@ It uses Microsoft Edge WebView2, which comes with Windows 11 and most Windows 10
 Your files live in `%LOCALAPPDATA%\PoofPC\sessions\<random id>\files`, which the app shows as `C:\`. The browser keeps its
 data next to it, in `browser`.
 
-- **When you close the window,** it disappears at once. PoofPC then ends the browser and every Git
-  and pnpm process, and deletes the session.
+- **When you close the window,** it disappears at once. PoofPC then ends the browser and every Git and pnpm
+  process, and deletes the session.
 - **If PoofPC crashes or is killed,** the next start deletes what was left behind. A session that is still open in
   another PoofPC window is never touched.
 - **Before deleting,** PoofPC checks that the folder is directly inside its own `sessions` folder, is not a link, has a
   valid random name and carries PoofPC's marker file. Links inside a session, such as the many in `node_modules`, are
   removed without touching what they point to.
+- **If something cannot be deleted,** PoofPC tries again for a few seconds and leaves the rest for its next start. It never
+  changes permissions to force it.
 
 This is normal deletion, **not secure erasure**. Recovery software may be able to bring files back.
 
@@ -147,6 +150,7 @@ This is normal deletion, **not secure erasure**. Recovery software may be able t
   that a system shell could interpret.
 - Some projects use `npx` in their install script, which can fail together with pnpm on Windows. The project often runs
   anyway.
+- A page pauses while another PoofPC window or menu covers it.
 - There is no text editor. `echo` can create a file or add a line to it.
 - The terminal has its own small set of commands. It is not `cmd` or PowerShell: there are no pipes, wildcards or batch files.
 - You cannot drag files in from Windows, or out to it.
@@ -171,24 +175,26 @@ They solve different problems. **To run code you do not trust, use Windows Sandb
 
 ## Measured performance
 
-Release build 0.1.0 on Windows 11 with an Intel Core i5-12400F, 16 GB of RAM and an NVIDIA RTX 3060. Your results
-will differ. Frame rates were measured on a 60 Hz screen, so 60 fps is the most it could show.
+Release build 0.2.0 on Windows 11 with an Intel Core i5-12400F, 16 GB of RAM and an NVIDIA RTX 3060. Your results
+will differ. Frame rates were measured on a 165 Hz screen, so 165 fps is the most it could show.
 
 | What | Result |
 |---|---|
-| Window visible after starting | 170–191 ms (233 ms the first time) |
-| CPU when idle, over 20 seconds | below 0.1% of one core |
-| Memory when idle | 67 MB (58 MB private) |
-| Listing and sorting 50,000 files | 0.1–0.3 s, in the background |
-| Scrolling through 50,000 files | 60 fps; 99% of frames within 17.0 ms, worst 18.0 ms |
-| During the first 12 s of cloning `rust-lang/rust` | 60 fps; 99% of frames within 17.0 ms, worst 18.2 ms |
-| Window gone after closing | 15–16 ms |
-| Session deleted and app ended, empty session | 91–93 ms |
-| Closing during a clone, with 50,000 files in the session | window gone in 52 ms, Git stopped in 61 ms, all deleted in 5.4 s |
-| Size of the `.exe` | 7.7 MB |
+| Window visible after starting | 181–187 ms (226 ms the first time) |
+| CPU when idle, browser closed or on its start page | below 0.1% of one core |
+| Memory when idle, browser closed | 67 MB (59 MB private) |
+| Memory with the browser open on its start page | 356 MB in 7 processes (197 MB private) |
+| Listing and sorting 50,000 files | 0.07 s, in the background |
+| Scrolling through 50,000 files | 165 fps; 99% of frames within 6.4 ms, worst 8.1 ms |
+| During the first 12 s of cloning `rust-lang/rust` | 165 fps; 99% of frames within 6.6 ms, worst 15.1 ms |
+| Window gone after closing | 13–15 ms |
+| Session deleted and app ended, empty session | 89–95 ms (0.36 s with the browser open) |
+| The project of the quick start: clone, install, server ready | 0.9 s, 3.9 s, 0.7 s |
+| Closing with that project running, 6,293 files | window gone in 5 ms, all deleted in 1.3 s |
+| Size of the `.exe` | 8.2 MB |
 
-A complete clone of `rust-lang/rust` took 26 to 32 seconds, and deleting it 16 to 20 seconds. After you close a session that
-large, PoofPC keeps deleting in the background with no window until it is done.
+With version 0.1.0, a complete clone of `rust-lang/rust` took 26 to 32 seconds, and deleting it 16 to 20 seconds. After you
+close a session that large, PoofPC keeps deleting in the background with no window until it is done.
 
 ## Build it yourself
 
