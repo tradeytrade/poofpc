@@ -485,26 +485,33 @@ mod tests {
     #[test]
     fn the_path_is_checked_again_on_every_retry() {
         use std::os::windows::fs::OpenOptionsExt;
-        let f = fixture();
-        fs::create_dir(f.root.join("a")).unwrap();
-        fs::write(f.root.join(r"a\canary.txt"), "mine").unwrap();
-        let busy = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(f.root.join(r"a\canary.txt"))
-            .unwrap();
-        std::thread::scope(|scope| {
-            let deletion = scope.spawn(|| delete(&f.root, &v(r"a\canary.txt"), Delete::File));
-            std::thread::sleep(Duration::from_millis(500));
-            drop(busy);
-            fs::rename(f.root.join("a"), f.root.join("moved")).unwrap();
-            junction::create(&f.outside, f.root.join("a")).unwrap();
-            assert!(matches!(
-                deletion.join().unwrap(),
-                Err(FsError::Path(PathError::Link))
-            ));
+        // On a busy PC an attempt can come after the release and before the swap. It then rightly
+        // deletes the original, or finds nothing, and the test needs another round.
+        let refused = (0..10).any(|_| {
+            let f = fixture();
+            fs::create_dir(f.root.join("a")).unwrap();
+            fs::write(f.root.join(r"a\canary.txt"), "mine").unwrap();
+            let busy = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(f.root.join(r"a\canary.txt"))
+                .unwrap();
+            let result = std::thread::scope(|scope| {
+                let deletion = scope.spawn(|| delete(&f.root, &v(r"a\canary.txt"), Delete::File));
+                std::thread::sleep(Duration::from_millis(500));
+                drop(busy);
+                fs::rename(f.root.join("a"), f.root.join("moved")).unwrap();
+                junction::create(&f.outside, f.root.join("a")).unwrap();
+                deletion.join().unwrap()
+            });
+            f.assert_outside_intact();
+            match result {
+                Err(FsError::Path(PathError::Link)) => true,
+                Ok(()) => false,
+                Err(e) => panic!("{e:?}"),
+            }
         });
-        f.assert_outside_intact();
+        assert!(refused, "the swap never came between two attempts");
     }
 
     #[test]

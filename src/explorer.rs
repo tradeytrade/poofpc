@@ -397,7 +397,9 @@ impl Explorer {
     fn show_toolbar(&mut self, ui: &mut Ui, action: &mut Option<Action>) {
         ui.horizontal(|ui| {
             let button = |ui: &mut Ui, enabled, glyph, name: &str| {
-                theme::glyph_button(ui, enabled, glyph, name).clicked()
+                theme::glyph_button(ui, enabled, glyph, name)
+                    .on_hover_text(name)
+                    .clicked()
             };
             if button(ui, !self.back.is_empty(), Glyph::Left, "Back") {
                 *action = Some(Action::Back);

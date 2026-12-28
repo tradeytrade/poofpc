@@ -1,10 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod browser;
 mod clock;
 mod command_line;
 #[cfg(feature = "dev")]
 mod dev;
+mod downloads;
 mod explorer;
 mod fsops;
 mod git;
@@ -20,7 +22,9 @@ mod theme;
 mod vpath;
 mod webview;
 
+use browser::Browser;
 use eframe::egui;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use session::Session;
 
 fn main() {
@@ -47,6 +51,12 @@ fn run() -> Result<(), String> {
         git: git::find(),
     };
 
+    let data = session.browser();
+    let parent = |cc: &eframe::CreationContext| match cc.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(window) => Some(window.hwnd.get()),
+        _ => None,
+    };
+
     let icon = eframe::icon_data::from_png_bytes(app::LOGO).unwrap_or_default();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -63,15 +73,16 @@ fn run() -> Result<(), String> {
         options,
         Box::new(|cc| {
             #[allow(unused_mut)]
-            let mut app = app::App::new(&cc.egui_ctx, machine);
+            let mut app = app::App::new(&cc.egui_ctx, machine, Browser::new(parent(cc), data));
             #[cfg(feature = "dev")]
             dev::attach(&mut app);
             Ok(Box::new(app))
         }),
     );
 
-    // The window is gone and all tasks are cancelled. If a file is still locked, the next start
-    // finishes the deletion.
+    // The window is gone and all tasks are cancelled. The browser needs a moment to exit. If a file
+    // is still locked after that, the next start finishes the deletion.
+    job::end_family(std::time::Duration::from_secs(10));
     let _ = session.close();
     result.map_err(|e| {
         let text = "PoofPC could not open its window. It needs OpenGL 2.1 or newer.";

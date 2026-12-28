@@ -1,5 +1,6 @@
 //! The desktop: icons, windows and the taskbar.
 
+use crate::browser::Browser;
 use crate::explorer::{self, Clipboard, Explorer};
 use crate::fsops::FsError;
 use crate::shell::{Machine, Style};
@@ -34,6 +35,7 @@ enum Content {
     Explorer(Box<Explorer>),
     Viewer(Viewer),
     Clone(CloneForm),
+    Browser,
     About,
 }
 
@@ -49,6 +51,7 @@ struct Window {
 pub struct App {
     pub machine: Machine,
     pub tasks: Tasks,
+    browser: Browser,
     windows: Vec<Window>,
     opened: u64,
     /// Grows whenever files may have changed.
@@ -62,7 +65,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(ctx: &egui::Context, machine: Machine) -> Self {
+    pub fn new(ctx: &egui::Context, machine: Machine, browser: Browser) -> Self {
         theme::apply(ctx);
         let logo = eframe::icon_data::from_png_bytes(LOGO).expect("the logo is a valid PNG");
         let size = [logo.width as usize, logo.height as usize];
@@ -75,6 +78,7 @@ impl App {
         Self {
             machine,
             tasks: Tasks::new(ctx.clone()),
+            browser,
             windows: Vec::new(),
             opened: 0,
             version: 0,
@@ -133,7 +137,19 @@ impl App {
         self.open(Content::Viewer(viewer), vec2(620.0, 440.0));
     }
 
-    fn launch(&mut self, icon: Icon) {
+    /// There is only one browser window. This opens it or brings it to the front.
+    pub fn open_browser(&mut self, ctx: &egui::Context) {
+        self.browser.open(ctx);
+        let open = |w: &&mut Window| matches!(w.content, Content::Browser);
+        if let Some(window) = self.windows.iter_mut().find(open) {
+            window.minimized = false;
+            window.raise(ctx);
+        } else {
+            self.open(Content::Browser, vec2(860.0, 560.0));
+        }
+    }
+
+    fn launch(&mut self, ctx: &egui::Context, icon: Icon) {
         match icon {
             Icon::Terminal => {
                 self.open_terminal();
@@ -142,6 +158,7 @@ impl App {
                 self.open_explorer();
             }
             Icon::Clone => self.open_clone_form(),
+            Icon::Browser => self.open_browser(ctx),
             _ => {
                 self.open(Content::About, vec2(420.0, 300.0));
             }
@@ -166,7 +183,15 @@ impl App {
                 }
                 Content::Explorer(e) => changed |= e.update().files_changed,
                 Content::Viewer(v) => v.update(),
-                Content::Clone(_) | Content::About => {}
+                Content::Clone(_) | Content::Browser | Content::About => {}
+            }
+        }
+        let outcome = self.browser.update(ctx, &self.machine, &self.tasks);
+        changed |= outcome.files_changed;
+        if outcome.clicked {
+            let browser = |w: &&mut Window| matches!(w.content, Content::Browser);
+            if let Some(window) = self.windows.iter_mut().find(browser) {
+                window.raise(ctx);
             }
         }
         // Something else may have changed the files while the app was in the background.
@@ -176,10 +201,10 @@ impl App {
         self.version += u64::from(changed);
 
         self.windows.retain(|w| {
-            if !w.open
-                && let Content::Terminal(t) = &w.content
-            {
-                t.cancel();
+            match &w.content {
+                Content::Terminal(t) if !w.open => t.cancel(),
+                Content::Browser if !w.open => self.browser.leave(),
+                _ => {}
             }
             w.open
         });
@@ -198,11 +223,14 @@ impl App {
             (Icon::Terminal, "Terminal"),
             (Icon::Folder, "Files"),
             (Icon::Clone, "Clone a repo"),
+            (Icon::Browser, "Browser"),
             (Icon::About, "About"),
         ];
+        let rows = (((rect.height() - 14.0) / 98.0) as usize).max(1);
         for (i, (icon, name)) in icons.into_iter().enumerate() {
+            let (column, row) = ((i / rows) as f32, (i % rows) as f32);
             let cell = Rect::from_min_size(
-                rect.min + vec2(14.0, 14.0 + i as f32 * 98.0),
+                rect.min + vec2(14.0 + column * 106.0, 14.0 + row * 98.0),
                 vec2(98.0, 90.0),
             );
             let response = ui.interact(cell, Id::unique(("icon", i)), Sense::click());
@@ -229,7 +257,7 @@ impl App {
             }
             let enter = response.has_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             if response.double_clicked() || enter {
-                self.launch(icon);
+                self.launch(ui.ctx(), icon);
             }
         }
     }
@@ -250,6 +278,7 @@ impl App {
                 (Icon::Terminal, "Terminal"),
                 (Icon::Folder, "Files"),
                 (Icon::Clone, "Clone a repo"),
+                (Icon::Browser, "Browser"),
             ] {
                 let (rect, response) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
                 if response.hovered() {
@@ -269,7 +298,7 @@ impl App {
             });
         });
         if let Some(icon) = launch {
-            self.launch(icon);
+            self.launch(ui.ctx(), icon);
         }
     }
 
@@ -290,7 +319,7 @@ impl App {
             (ui.available_width() / self.windows.len().max(1) as f32 - 8.0).clamp(36.0, 150.0);
         for window in &mut self.windows {
             let on_top = window.layer == top && !window.minimized;
-            let title = RichText::new(window.title()).size(12.5);
+            let title = RichText::new(window.title(&self.browser)).size(12.5);
             let title = if window.minimized {
                 title.weak()
             } else {
@@ -319,7 +348,9 @@ impl App {
         let mut open_text = None;
         let mut clone = None;
         for window in self.windows.iter_mut().filter(|w| !w.minimized) {
-            let title = RichText::new(window.title()).size(13.5).strong();
+            let title = RichText::new(window.title(&self.browser))
+                .size(13.5)
+                .strong();
             let active = window.layer == top;
             let resizable = !matches!(window.content, Content::About | Content::Clone(_));
             let shown = egui::Window::new(title)
@@ -359,6 +390,7 @@ impl App {
                             clone = Some((window.id, line));
                         }
                     }
+                    Content::Browser => self.browser.show(ui),
                     Content::About => show_about(ui, &self.logo),
                 });
             if let Some(shown) = shown {
@@ -429,7 +461,7 @@ impl App {
 }
 
 impl Window {
-    fn title(&self) -> String {
+    fn title(&self, browser: &Browser) -> String {
         match &self.content {
             Content::Terminal(_) => "Terminal".to_owned(),
             Content::Explorer(e) => {
@@ -438,6 +470,7 @@ impl Window {
             }
             Content::Viewer(v) => v.title.clone(),
             Content::Clone(_) => "Clone a repository".to_owned(),
+            Content::Browser => browser.title().to_owned(),
             Content::About => "About PoofPC".to_owned(),
         }
     }
@@ -540,6 +573,9 @@ impl App {
             self.show_desktop(ui);
             self.show_windows(ui, ui.max_rect());
         });
+        let browser = |w: &&Window| matches!(w.content, Content::Browser);
+        let layer = self.windows.iter().find(browser).and_then(|w| w.layer);
+        self.browser.arrange(ui.ctx(), layer);
     }
 }
 
@@ -554,9 +590,10 @@ impl eframe::App for App {
         self.draw(ui);
     }
 
-    /// The window is closing. `main` deletes the session once it is gone.
+    /// The app is closing, but its window still exists. `main` deletes the session afterwards.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.tasks.cancel_all();
+        self.browser.close();
     }
 }
 
@@ -590,7 +627,8 @@ mod tests {
             git: git::find(),
         };
         let ctx = egui::Context::default();
-        let app = App::new(&ctx, machine);
+        let browser = Browser::new(None, tmp.path().join("browser"));
+        let app = App::new(&ctx, machine, browser);
         let mut desk = Desk {
             _tmp: tmp,
             root,

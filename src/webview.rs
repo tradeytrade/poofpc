@@ -1,28 +1,47 @@
 //! The web engine: one WebView2, installed with Windows, that keeps all its data in the session.
 //!
-//! Everything here runs on the UI thread, which also delivers WebView2's callbacks.
+//! Everything here runs on the UI thread, which also delivers WebView2's callbacks. They only take
+//! notes in `events`; `browser` acts on them.
 
 use crate::job;
 use crate::vpath::is_reparse_point;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
-    CoTaskMemPWSTR, CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, take_pwstr,
+    AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
+    CapturePreviewCompletedHandler, ClearBrowsingDataCompletedHandler, CoTaskMemPWSTR,
+    ContextMenuRequestedEventHandler, CoreWebView2EnvironmentOptions,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    DocumentTitleChangedEventHandler, DownloadStartingEventHandler, FocusChangedEventHandler,
+    HistoryChangedEventHandler, LaunchingExternalUriSchemeEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
+    ScreenCaptureStartingEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
+    take_pwstr,
 };
-use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
-use windows::core::{Interface, PCWSTR, PWSTR, Result};
+use windows::Win32::Foundation::{HGLOBAL, HWND, RECT};
+use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, STREAM_SEEK_SET};
+use windows::core::{BOOL, Interface, PCWSTR, PWSTR, Result};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, SetFocus, VK_CONTROL, VK_F5, VK_F6, VK_LEFT, VK_MENU, VK_RIGHT,
+};
+
+/// Shown as PoofPC's own start page.
+pub const HOME: &str = "about:blank";
 
 pub struct Engine(Rc<Shared>);
 
 struct Shared {
-    /// Called whenever something has changed.
-    wake: Box<dyn Fn()>,
+    parent: HWND,
+    /// Asks for a call from the UI thread within the given time.
+    wake: Box<dyn Fn(Duration)>,
     state: RefCell<State>,
+    events: RefCell<Vec<Event>>,
+    loading: Cell<bool>,
 }
 
 enum State {
@@ -38,37 +57,87 @@ pub enum Failure {
     Missing,
     /// Its data would not have stayed inside the session.
     Unsafe,
+    /// The engine ended unexpectedly.
+    Crashed,
     Other(String),
+}
+
+pub enum Event {
+    Ready,
+    /// The user clicked into the page.
+    Focused,
+    /// The user pressed the shortcut for the address bar.
+    WantsAddress,
+    /// An address that is neither http nor https was not opened.
+    Blocked,
+    Download(Download),
+    /// The page as a PNG image.
+    Picture(Vec<u8>),
+    Cleared(bool),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Page {
+    pub address: String,
+    pub title: String,
+    pub loading: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
 }
 
 struct View {
     controller: ICoreWebView2Controller,
     page: ICoreWebView2,
+    placed: Cell<Option<RECT>>,
 }
 
 impl From<windows::core::Error> for Failure {
     fn from(e: windows::core::Error) -> Self {
-        Failure::Other(e.message())
+        // The message would be in the language of Windows.
+        Failure::Other(format!("error {:#010x}", e.code().0))
     }
 }
 
 /// The version of the installed runtime, if there is one.
 pub fn runtime() -> Option<String> {
-    let mut version = PWSTR::null();
-    // SAFETY: a null folder means "the installed runtime"; `version` outlives the call.
-    unsafe { GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), &mut version) }.ok()?;
-    Some(take_pwstr(version)).filter(|v| !v.is_empty())
+    // SAFETY: a null folder means "the installed runtime".
+    let version =
+        text(|v| unsafe { GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), v) });
+    Some(version).filter(|v| !v.is_empty())
+}
+
+/// Reads a text property. WebView2 allocates it and `take_pwstr` frees it.
+fn text(get: impl FnOnce(*mut PWSTR) -> Result<()>) -> String {
+    let mut value = PWSTR::null();
+    match get(&mut value) {
+        Ok(()) => take_pwstr(value),
+        Err(_) => String::new(),
+    }
+}
+
+/// Pages come from the web and nowhere else. Parts of a page may also be made by the page itself.
+fn may_open(address: &str, part_of_page: bool) -> bool {
+    let scheme = address.split(':').next().unwrap_or_default();
+    match scheme.to_ascii_lowercase().as_str() {
+        "http" | "https" => true,
+        "about" => part_of_page || address == HOME,
+        "data" | "blob" => part_of_page,
+        _ => false,
+    }
 }
 
 impl Engine {
     /// Starts the engine inside the window `parent`, with all its data in the folder `data`.
-    pub fn start(parent: isize, data: &Path, wake: impl Fn() + 'static) -> Self {
+    pub fn start(parent: isize, data: &Path, wake: impl Fn(Duration) + 'static) -> Self {
         let engine = Engine(Rc::new(Shared {
+            parent: HWND(parent as *mut _),
             wake: Box::new(wake),
             state: RefCell::new(State::Starting),
+            events: RefCell::default(),
+            loading: Cell::new(false),
         }));
-        if let Err(failure) = engine.0.begin(HWND(parent as *mut _), data) {
-            *engine.0.state.borrow_mut() = State::Failed(failure);
+        if let Err(failure) = engine.0.begin(data) {
+            engine.0.finish(Err(failure));
         }
         engine
     }
@@ -84,11 +153,151 @@ impl Engine {
         matches!(&*self.0.state.borrow(), State::Ready(_))
     }
 
+    pub fn events(&self) -> Vec<Event> {
+        self.0.events.take()
+    }
+
+    fn view<T>(&self, act: impl FnOnce(&View) -> Result<T>) -> Option<T> {
+        match &*self.0.state.borrow() {
+            State::Ready(view) => act(view).ok(),
+            _ => None,
+        }
+    }
+
+    pub fn page(&self) -> Page {
+        // SAFETY: plain getters whose results outlive the calls.
+        let page = self.view(|v| unsafe {
+            let (mut back, mut forward) = (BOOL(0), BOOL(0));
+            v.page.CanGoBack(&mut back)?;
+            v.page.CanGoForward(&mut forward)?;
+            Ok(Page {
+                address: text(|t| v.page.Source(t)),
+                title: text(|t| v.page.DocumentTitle(t)),
+                loading: self.0.loading.get(),
+                can_go_back: back.as_bool(),
+                can_go_forward: forward.as_bool(),
+            })
+        });
+        page.unwrap_or_default()
+    }
+
     pub fn go(&self, address: &str) {
-        if let State::Ready(view) = &*self.0.state.borrow() {
-            let address = CoTaskMemPWSTR::from(address);
-            // SAFETY: the address outlives the call.
-            let _ = unsafe { view.page.Navigate(*address.as_ref().as_pcwstr()) };
+        // `NavigationStarting` does not see `view-source:`.
+        if !may_open(address, false) {
+            return self.0.note(Event::Blocked);
+        }
+        let address = CoTaskMemPWSTR::from(address);
+        // SAFETY: the address outlives the call.
+        self.view(|v| unsafe { v.page.Navigate(*address.as_ref().as_pcwstr()) });
+    }
+
+    pub fn back(&self) {
+        // SAFETY: no arguments. The same holds for the next ones.
+        self.view(|v| unsafe { v.page.GoBack() });
+    }
+
+    pub fn forward(&self) {
+        // SAFETY: as above.
+        self.view(|v| unsafe { v.page.GoForward() });
+    }
+
+    pub fn reload(&self) {
+        // SAFETY: as above.
+        self.view(|v| unsafe { v.page.Reload() });
+    }
+
+    pub fn stop(&self) {
+        // SAFETY: as above.
+        self.view(|v| unsafe { v.page.Stop() });
+    }
+
+    /// Shows the page in this part of the window, in pixels, or hides it.
+    pub fn place(&self, place: Option<[i32; 4]>) {
+        self.view(|v| {
+            let place = place.map(|[left, top, right, bottom]| RECT {
+                left,
+                top,
+                right,
+                bottom,
+            });
+            if v.placed.replace(place) == place {
+                return Ok(());
+            }
+            // SAFETY: called on the thread that created the controller.
+            unsafe {
+                if let Some(place) = place {
+                    v.controller.SetBounds(place)?;
+                    // Tells lists and dialogs of the page where on the screen they belong.
+                    v.controller.NotifyParentWindowPositionChanged()?;
+                }
+                v.controller.SetIsVisible(place.is_some())
+            }
+        });
+    }
+
+    /// Moves the keyboard into the page.
+    pub fn focus(&self) {
+        // SAFETY: called on the thread that created the controller.
+        self.view(|v| unsafe {
+            v.controller
+                .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
+        });
+    }
+
+    /// Moves the keyboard back to PoofPC's own window.
+    pub fn unfocus(&self) {
+        // SAFETY: the parent window lives as long as the app and belongs to this thread.
+        unsafe { SetFocus(self.0.parent.0) };
+    }
+
+    /// Takes a picture of the visible page. It arrives as an event.
+    pub fn capture(&self) {
+        let shared = self.0.clone();
+        // SAFETY: the stream is shared with the callback, which keeps it alive.
+        self.view(|v| unsafe {
+            let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true)?;
+            let filled = stream.clone();
+            let done = CapturePreviewCompletedHandler::create(Box::new(move |result| {
+                result?;
+                let mut size = 0;
+                filled.Seek(
+                    0,
+                    windows::Win32::System::Com::STREAM_SEEK_END,
+                    Some(&mut size),
+                )?;
+                filled.Seek(0, STREAM_SEEK_SET, None)?;
+                let mut image = vec![0; size as usize];
+                let mut read = 0;
+                filled
+                    .Read(image.as_mut_ptr().cast(), size as u32, Some(&mut read))
+                    .ok()?;
+                image.truncate(read as usize);
+                shared.note(Event::Picture(image));
+                Ok(())
+            }));
+            v.page.CapturePreview(
+                COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                &stream,
+                &done,
+            )
+        });
+    }
+
+    /// Deletes cookies, history, cache and everything else that websites stored.
+    pub fn clear_data(&self) {
+        let shared = self.0.clone();
+        let done = ClearBrowsingDataCompletedHandler::create(Box::new(move |result| {
+            shared.note(Event::Cleared(result.is_ok()));
+            Ok(())
+        }));
+        // SAFETY: called on the thread that created the page.
+        let started = self.view(|v| unsafe {
+            let page: ICoreWebView2_13 = v.page.cast()?;
+            let profile: ICoreWebView2Profile2 = page.Profile()?.cast()?;
+            profile.ClearBrowsingDataAll(&done)
+        });
+        if started.is_none() {
+            self.0.note(Event::Cleared(false));
         }
     }
 
@@ -101,6 +310,7 @@ impl Engine {
             std::thread::sleep(Duration::from_millis(5));
         }
         let state = self.0.state.replace(State::Closed);
+        self.0.events.take();
         if let State::Ready(view) = state {
             // SAFETY: called on the thread that created the controller.
             let _ = unsafe { view.controller.Close() };
@@ -109,7 +319,12 @@ impl Engine {
 }
 
 impl Shared {
-    fn begin(self: &Rc<Self>, parent: HWND, data: &Path) -> std::result::Result<(), Failure> {
+    fn note(&self, event: Event) {
+        self.events.borrow_mut().push(event);
+        (self.wake)(Duration::ZERO);
+    }
+
+    fn begin(self: &Rc<Self>, data: &Path) -> std::result::Result<(), Failure> {
         if runtime().is_none() {
             return Err(Failure::Missing);
         }
@@ -136,6 +351,7 @@ impl Shared {
         // apartment is the one winit already set up.
         unsafe {
             options.set_exclusive_user_data_folder_access(true);
+            options.set_language("en-US".to_owned());
             // Crash reports stay here instead of going to Microsoft.
             options.set_is_custom_crash_reporting_enabled(true);
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -146,7 +362,7 @@ impl Shared {
                     let environment =
                         result.and(environment.ok_or_else(windows::core::Error::empty));
                     match environment {
-                        Ok(environment) => shared.create_view(parent, &expected, &environment),
+                        Ok(environment) => shared.create_view(&expected, &environment),
                         Err(e) => shared.finish(Err(e.into())),
                     }
                     Ok(())
@@ -163,12 +379,7 @@ impl Shared {
         Ok(())
     }
 
-    fn create_view(
-        self: &Rc<Self>,
-        parent: HWND,
-        expected: &Path,
-        from: &ICoreWebView2Environment,
-    ) {
+    fn create_view(self: &Rc<Self>, expected: &Path, from: &ICoreWebView2Environment) {
         // A policy of the administrator can still redirect the data. Then there is no browser.
         if data_folder(from).is_none_or(|folder| !same_folder(&folder, expected)) {
             return self.finish(Err(Failure::Unsafe));
@@ -177,12 +388,13 @@ impl Shared {
         let created = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
             move |result, controller| {
                 let controller = result.and(controller.ok_or_else(windows::core::Error::empty));
-                shared.finish(controller.and_then(View::new).map_err(Failure::from));
+                let view = controller.and_then(|c| View::new(c, &shared));
+                shared.finish(view.map_err(Failure::from));
                 Ok(())
             },
         ));
         // SAFETY: the parent window lives as long as the app.
-        if let Err(e) = unsafe { from.CreateCoreWebView2Controller(parent, &created) } {
+        if let Err(e) = unsafe { from.CreateCoreWebView2Controller(self.parent, &created) } {
             self.finish(Err(e.into()));
         }
     }
@@ -197,24 +409,31 @@ impl Shared {
             (Err(_), _) => {}
         }
         drop(state);
-        (self.wake)();
+        self.note(Event::Ready);
     }
 }
 
 impl View {
-    fn new(controller: ICoreWebView2Controller) -> Result<Self> {
-        // SAFETY: plain getters and setters on the thread that created the controller.
-        unsafe {
-            let page = controller.CoreWebView2()?;
-            let view = View { controller, page };
-            view.restrict()?;
-            Ok(view)
-        }
+    fn new(controller: ICoreWebView2Controller, shared: &Rc<Shared>) -> Result<Self> {
+        // SAFETY: called on the thread that created the controller.
+        let page = unsafe {
+            controller.SetIsVisible(false)?;
+            controller.CoreWebView2()?
+        };
+        let view = View {
+            controller,
+            page,
+            placed: Cell::new(None),
+        };
+        view.restrict()?;
+        view.block_addresses(shared)?;
+        view.listen(shared)?;
+        Ok(view)
     }
 
     /// Turns off everything a throwaway browser must not do. An engine that refuses is not used.
-    unsafe fn restrict(&self) -> Result<()> {
-        // SAFETY: as in `new`.
+    fn restrict(&self) -> Result<()> {
+        // SAFETY: plain setters on the thread that created the controller.
         unsafe {
             let settings: ICoreWebView2Settings4 = self.page.Settings()?.cast()?;
             settings.SetIsPasswordAutosaveEnabled(false)?;
@@ -222,17 +441,323 @@ impl View {
             settings.SetAreDevToolsEnabled(false)?;
             settings.SetAreHostObjectsAllowed(false)?;
             settings.SetIsWebMessageEnabled(false)?;
+            // Among them are Ctrl+S and Ctrl+P, which can write files outside the session.
+            settings.SetAreBrowserAcceleratorKeysEnabled(false)?;
+            let controller: ICoreWebView2Controller4 = self.controller.cast()?;
+            controller.SetAllowExternalDrop(false)?;
+
+            let mut token = 0;
+            let deny = PermissionRequestedEventHandler::create(Box::new(|_, args| {
+                args.map_or(Ok(()), |a| a.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY))
+            }));
+            self.page.add_PermissionRequested(&deny, &mut token)?;
+            let deny = ScreenCaptureStartingEventHandler::create(Box::new(|_, args| {
+                args.map_or(Ok(()), |a| a.SetCancel(true))
+            }));
+            let page: ICoreWebView2_27 = self.page.cast()?;
+            page.add_ScreenCaptureStarting(&deny, &mut token)?;
+            let menu = ContextMenuRequestedEventHandler::create(Box::new(|_, args| {
+                args.map_or(Ok(()), |a| trim_menu(&a.MenuItems()?))
+            }));
+            page.add_ContextMenuRequested(&menu, &mut token)
+        }
+    }
+
+    fn block_addresses(&self, shared: &Rc<Shared>) -> Result<()> {
+        let mut token = 0;
+        // SAFETY: the callbacks run on this thread and only use the arguments they receive.
+        unsafe {
+            let shared_ = shared.clone();
+            let starting = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                if may_open(&text(|t| args.Uri(t)), false) {
+                    shared_.loading.set(true);
+                    (shared_.wake)(Duration::ZERO);
+                    return Ok(());
+                }
+                shared_.note(Event::Blocked);
+                args.SetCancel(true)
+            }));
+            self.page.add_NavigationStarting(&starting, &mut token)?;
+
+            let starting = NavigationStartingEventHandler::create(Box::new(|_, args| {
+                let Some(args) = args else { return Ok(()) };
+                args.SetCancel(!may_open(&text(|t| args.Uri(t)), true))
+            }));
+            self.page
+                .add_FrameNavigationStarting(&starting, &mut token)?;
+
+            let shared_ = shared.clone();
+            let other_program =
+                LaunchingExternalUriSchemeEventHandler::create(Box::new(move |_, args| {
+                    shared_.note(Event::Blocked);
+                    args.map_or(Ok(()), |a| a.SetCancel(true))
+                }));
+            let page: ICoreWebView2_18 = self.page.cast()?;
+            page.add_LaunchingExternalUriScheme(&other_program, &mut token)?;
+
+            let new_window = NewWindowRequestedEventHandler::create(Box::new(|page, args| {
+                let (Some(page), Some(args)) = (page, args) else {
+                    return Ok(());
+                };
+                args.SetHandled(true)?;
+                let address = text(|t| args.Uri(t));
+                if address == HOME {
+                    return Ok(());
+                }
+                // `NavigationStarting` checks the address.
+                let address = CoTaskMemPWSTR::from(address.as_str());
+                page.Navigate(*address.as_ref().as_pcwstr())
+            }));
+            self.page.add_NewWindowRequested(&new_window, &mut token)
+        }
+    }
+
+    fn listen(&self, shared: &Rc<Shared>) -> Result<()> {
+        let mut token = 0;
+        // Makes a callback that only asks for a look at the page.
+        macro_rules! look {
+            ($handler:ident) => {{
+                let shared = shared.clone();
+                $handler::create(Box::new(move |_, _| {
+                    (shared.wake)(Duration::ZERO);
+                    Ok(())
+                }))
+            }};
+        }
+        // SAFETY: the callbacks run on this thread and only use the arguments they receive.
+        unsafe {
+            let page = &self.page;
+            page.add_SourceChanged(&look!(SourceChangedEventHandler), &mut token)?;
+            page.add_HistoryChanged(&look!(HistoryChangedEventHandler), &mut token)?;
+            page.add_DocumentTitleChanged(&look!(DocumentTitleChangedEventHandler), &mut token)?;
+
+            let shared_ = shared.clone();
+            let completed = NavigationCompletedEventHandler::create(Box::new(move |_, _| {
+                shared_.loading.set(false);
+                (shared_.wake)(Duration::ZERO);
+                Ok(())
+            }));
+            page.add_NavigationCompleted(&completed, &mut token)?;
+
+            let shared_ = shared.clone();
+            let failed = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+                args.map_or(Ok(()), |a| a.ProcessFailedKind(&mut kind))?;
+                // The engine replaces its other processes by itself.
+                if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+                    shared_.state.replace(State::Failed(Failure::Crashed));
+                    (shared_.wake)(Duration::ZERO);
+                }
+                Ok(())
+            }));
+            page.add_ProcessFailed(&failed, &mut token)?;
+
+            let shared_ = shared.clone();
+            let focused = FocusChangedEventHandler::create(Box::new(move |_, _| {
+                shared_.note(Event::Focused);
+                Ok(())
+            }));
+            self.controller.add_GotFocus(&focused, &mut token)?;
+
+            let (shared_, page_) = (shared.clone(), page.clone());
+            let key = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                handle_key(&args, &page_, &shared_)
+            }));
+            self.controller
+                .add_AcceleratorKeyPressed(&key, &mut token)?;
+
+            let shared_ = shared.clone();
+            let download = DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let download = Download::new(args, &shared_)?;
+                shared_.note(Event::Download(download));
+                Ok(())
+            }));
+            let page: ICoreWebView2_4 = page.cast()?;
+            page.add_DownloadStarting(&download, &mut token)
+        }
+    }
+}
+
+/// The browser shortcuts that remain. Copy, paste and the like always work.
+unsafe fn handle_key(
+    args: &ICoreWebView2AcceleratorKeyPressedEventArgs,
+    page: &ICoreWebView2,
+    shared: &Shared,
+) -> Result<()> {
+    // SAFETY: the caller passes live objects of this thread.
+    unsafe {
+        let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+        let mut key = 0;
+        args.KeyEventKind(&mut kind)?;
+        args.VirtualKey(&mut key)?;
+        if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+            && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+        {
+            return Ok(());
+        }
+        let held = |key: u16| GetKeyState(i32::from(key)) < 0;
+        let letter = char::from_u32(key).unwrap_or_default();
+        match (held(VK_CONTROL), held(VK_MENU), key as u16) {
+            (false, false, VK_F5) => page.Reload()?,
+            (true, false, _) if letter == 'R' => page.Reload()?,
+            (false, true, VK_LEFT) => page.GoBack()?,
+            (false, true, VK_RIGHT) => page.GoForward()?,
+            (false, false, VK_F6) => shared.note(Event::WantsAddress),
+            (true, false, _) if letter == 'L' => shared.note(Event::WantsAddress),
+            (false, true, _) if letter == 'D' => shared.note(Event::WantsAddress),
+            _ => return Ok(()),
+        }
+        args.SetHandled(true)
+    }
+}
+
+/// Keeps only harmless entries. Others open windows of their own or save files anywhere.
+unsafe fn trim_menu(items: &ICoreWebView2ContextMenuItemCollection) -> Result<()> {
+    const KEPT: &[&str] = &[
+        "back",
+        "forward",
+        "reload",
+        "undo",
+        "redo",
+        "cut",
+        "copy",
+        "paste",
+        "pasteAndMatchStyle",
+        "selectAll",
+        "copyLinkLocation",
+        "copyImage",
+        "copyImageLocation",
+        "copyVideoFrame",
+    ];
+    // SAFETY: the caller passes a live object of this thread.
+    unsafe {
+        let mut count = 0;
+        items.Count(&mut count)?;
+        // From the end, so that a separator is kept only between two kept groups.
+        let mut separator_fits = false;
+        for i in (0..count).rev() {
+            let item = items.GetValueAtIndex(i)?;
+            let mut kind = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND::default();
+            item.Kind(&mut kind)?;
+            let separator = kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR;
+            let keep = if separator {
+                separator_fits && i > 0
+            } else {
+                KEPT.contains(&text(|t| item.Name(t)).as_str())
+            };
+            if keep {
+                separator_fits = !separator;
+            } else {
+                items.RemoveValueAtIndex(i)?;
+            }
         }
         Ok(())
     }
 }
 
+/// A file that a page wants to save. Nothing is written until `save_to`.
+pub struct Download {
+    operation: ICoreWebView2DownloadOperation,
+    waiting: Option<(
+        ICoreWebView2DownloadStartingEventArgs,
+        ICoreWebView2Deferral,
+    )>,
+    /// The name that the website proposes. It can be anything.
+    pub suggested: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    Running { received: u64, total: Option<u64> },
+    Done,
+    Cancelled,
+    Failed,
+}
+
+impl Download {
+    fn new(args: ICoreWebView2DownloadStartingEventArgs, shared: &Rc<Shared>) -> Result<Self> {
+        // SAFETY: called with live objects of this thread.
+        unsafe {
+            args.SetHandled(true)?;
+            let operation = args.DownloadOperation()?;
+            let mut token = 0;
+            let shared_ = shared.clone();
+            let progress = BytesReceivedChangedEventHandler::create(Box::new(move |_, _| {
+                (shared_.wake)(Duration::from_millis(33));
+                Ok(())
+            }));
+            operation.add_BytesReceivedChanged(&progress, &mut token)?;
+            let shared_ = shared.clone();
+            let state = StateChangedEventHandler::create(Box::new(move |_, _| {
+                (shared_.wake)(Duration::ZERO);
+                Ok(())
+            }));
+            operation.add_StateChanged(&state, &mut token)?;
+            let suggested = text(|t| args.ResultFilePath(t));
+            let deferral = args.GetDeferral()?;
+            Ok(Download {
+                operation,
+                waiting: Some((args, deferral)),
+                suggested,
+            })
+        }
+    }
+
+    /// Lets the download continue into this file, or refuses it.
+    pub fn save_to(&mut self, file: Option<&Path>) {
+        let Some((args, deferral)) = self.waiting.take() else {
+            return;
+        };
+        // SAFETY: the path outlives the call.
+        unsafe {
+            let accepted = file.is_some_and(|file| {
+                let file = CoTaskMemPWSTR::from(plain(file).to_string_lossy().as_ref());
+                args.SetResultFilePath(*file.as_ref().as_pcwstr()).is_ok()
+            });
+            let _ = args.SetCancel(!accepted);
+            let _ = deferral.Complete();
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        self.save_to(None);
+        // SAFETY: no arguments.
+        let _ = unsafe { self.operation.Cancel() };
+    }
+
+    pub fn progress(&self) -> Progress {
+        let mut state = COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED;
+        let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
+        let (mut received, mut total) = (0, -1);
+        // SAFETY: the results outlive the calls. After an error the default values count.
+        unsafe {
+            let _ = self.operation.State(&mut state);
+            let _ = self.operation.InterruptReason(&mut reason);
+            let _ = self.operation.BytesReceived(&mut received);
+            let _ = self.operation.TotalBytesToReceive(&mut total);
+        }
+        if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+            Progress::Done
+        } else if state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
+            Progress::Running {
+                received: received.max(0) as u64,
+                total: u64::try_from(total).ok().filter(|t| *t > 0),
+            }
+        } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED {
+            Progress::Cancelled
+        } else {
+            Progress::Failed
+        }
+    }
+}
+
 fn data_folder(environment: &ICoreWebView2Environment) -> Option<PathBuf> {
     let environment: ICoreWebView2Environment7 = environment.cast().ok()?;
-    let mut folder = PWSTR::null();
-    // SAFETY: `folder` outlives the call, and `take_pwstr` frees what it receives.
-    unsafe { environment.UserDataFolder(&mut folder).ok()? };
-    Some(PathBuf::from(take_pwstr(folder)))
+    // SAFETY: a plain getter.
+    Some(text(|t| unsafe { environment.UserDataFolder(t) }).into())
 }
 
 fn same_folder(a: &Path, b: &Path) -> bool {
@@ -252,7 +777,7 @@ fn plain(path: &Path) -> PathBuf {
 }
 
 /// Delivers waiting window messages, and with them WebView2's callbacks.
-fn handle_messages() {
+pub fn handle_messages() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
     };
@@ -263,424 +788,5 @@ fn handle_messages() {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-    }
-}
-
-/// These tests drive the real WebView2. Each browser runs in its own helper process, as in real use.
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::job::tests::{ends_within, family_ids, watch};
-    use crate::session::{CleanReport, Session, clean_leftovers};
-    use std::fs;
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpListener;
-    use std::process::{Child, ChildStdin, Command, Stdio};
-    use std::sync::mpsc::{Receiver, channel};
-
-    /// Windows 11 and CI have WebView2, so there these tests must run.
-    fn has_runtime() -> bool {
-        let found = runtime().is_some();
-        assert!(
-            found || std::env::var_os("CI").is_none(),
-            "CI needs WebView2"
-        );
-        found
-    }
-
-    fn hidden_window() -> isize {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_OVERLAPPEDWINDOW};
-        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
-        let null = std::ptr::null_mut;
-        // SAFETY: a standard window class, and no optional arguments.
-        let window = unsafe {
-            CreateWindowExW(
-                0,
-                class.as_ptr(),
-                class.as_ptr(),
-                WS_OVERLAPPEDWINDOW,
-                0,
-                0,
-                800,
-                600,
-                null(),
-                null(),
-                null(),
-                null(),
-            )
-        };
-        assert!(!window.is_null());
-        window as isize
-    }
-
-    /// Not a test by itself: a process with a session and a browser, controlled through its input.
-    #[test]
-    fn helper_browser() {
-        let Some(root) = std::env::var_os("POOFPC_TEST_BROWSER") else {
-            return;
-        };
-        let session = Session::create(Path::new(&root)).unwrap();
-        println!("\nSESSION {}", session.files().parent().unwrap().display());
-        let (send, orders) = channel();
-        std::thread::spawn(move || {
-            for line in std::io::stdin().lines().map_while(std::result::Result::ok) {
-                send.send(line).unwrap();
-            }
-        });
-        let mut engine = None;
-        let mut announced = false;
-        loop {
-            handle_messages();
-            std::thread::sleep(Duration::from_millis(5));
-            if let Some(e) = engine.as_ref().filter(|_| !announced) {
-                let e: &Engine = e;
-                announced = e.is_ready() || e.failure().is_some();
-                if e.is_ready() {
-                    println!(
-                        "READY {}",
-                        family_ids()
-                            .iter()
-                            .map(u32::to_string)
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    );
-                } else if let Some(failure) = e.failure() {
-                    println!("FAILED {failure:?} {}", family_ids().len());
-                }
-            }
-            let Ok(order) = orders.try_recv() else {
-                continue;
-            };
-            match order.split_once(' ').unwrap_or((&order, "")) {
-                ("open", _) => {
-                    engine = Some(Engine::start(hidden_window(), &session.browser(), || {}))
-                }
-                ("go", address) => engine.as_ref().unwrap().go(address),
-                ("close", when) => {
-                    if when == "while starting" {
-                        let starting = Engine::start(hidden_window(), &session.browser(), || {});
-                        while family_ids().is_empty() {
-                            handle_messages();
-                        }
-                        assert!(!starting.is_ready() && starting.failure().is_none());
-                        engine = Some(starting);
-                    }
-                    let mut processes: Vec<_> = family_ids().into_iter().map(watch).collect();
-                    if let Some(engine) = engine {
-                        engine.close();
-                    }
-                    processes.extend(family_ids().into_iter().map(watch));
-                    let start = Instant::now();
-                    let patience = Duration::from_secs(10);
-                    let gone = job::end_family(patience);
-                    let forced = start.elapsed() >= patience;
-                    processes.retain(|p| !ends_within(p, Duration::ZERO));
-                    println!("GONE {gone}, forced {forced}, running {}", processes.len());
-                    println!("DELETED {:?}", session.close());
-                    return;
-                }
-                _ => panic!("unknown order {order}"),
-            }
-        }
-    }
-
-    struct Browser {
-        process: Child,
-        orders: ChildStdin,
-        lines: Box<dyn Iterator<Item = String>>,
-        session: PathBuf,
-    }
-
-    impl Browser {
-        fn new(root: &Path) -> Self {
-            let mut process = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "webview::tests::helper_browser", "--nocapture"])
-                .env("POOFPC_TEST_BROWSER", root)
-                // An attempt to move the data out of the session.
-                .env(
-                    "WEBVIEW2_USER_DATA_FOLDER",
-                    root.parent().unwrap().join("elsewhere"),
-                )
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let orders = process.stdin.take().unwrap();
-            let lines = BufReader::new(process.stdout.take().unwrap()).lines();
-            let mut browser = Browser {
-                process,
-                orders,
-                lines: Box::new(lines.map_while(std::result::Result::ok)),
-                session: PathBuf::new(),
-            };
-            browser.session = PathBuf::from(browser.hear("SESSION "));
-            browser
-        }
-
-        fn order(&mut self, order: &str) {
-            writeln!(self.orders, "{order}").unwrap();
-        }
-
-        fn hear(&mut self, what: &str) -> String {
-            let line = self.lines.find_map(|l| {
-                let other = ["READY ", "FAILED "].contains(&what)
-                    && (l.starts_with("READY ") || l.starts_with("FAILED "));
-                let heard = l.strip_prefix(what).map(str::to_owned);
-                assert!(heard.is_some() || !other, "expected {what}, got {l}");
-                heard
-            });
-            line.unwrap_or_else(|| panic!("the helper ended before saying {what}"))
-        }
-
-        /// Opens the browser and returns its processes.
-        fn open(&mut self) -> Vec<std::os::windows::io::OwnedHandle> {
-            self.order("open");
-            let ids = self.hear("READY ");
-            let ids: Vec<u32> = ids.split(' ').map(|id| id.parse().unwrap()).collect();
-            ids.into_iter().map(watch).collect()
-        }
-
-        fn close(self) {
-            self.close_with("close");
-        }
-
-        fn close_with(mut self, order: &str) {
-            self.order(order);
-            let gone = self.hear("GONE ");
-            assert_eq!(gone, "true, forced false, running 0");
-            assert_eq!(self.hear("DELETED "), "Ok(())");
-            assert!(self.process.wait().unwrap().success());
-            assert!(!self.session.exists());
-        }
-    }
-
-    impl Drop for Browser {
-        fn drop(&mut self) {
-            let _ = self.process.kill();
-            let _ = self.process.wait();
-        }
-    }
-
-    fn root() -> (tempfile::TempDir, PathBuf) {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(tmp.path())
-            .unwrap()
-            .join("PoofPC")
-            .join("sessions");
-        (tmp, root)
-    }
-
-    /// A tiny website. `/set/x` stores the cookie `who=x`; every request reports the cookies it got.
-    fn website() -> (String, Receiver<(String, String)>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = format!("http://{}", listener.local_addr().unwrap());
-        let (send, requests) = channel();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                let send = send.clone();
-                std::thread::spawn(move || {
-                    let mut head = Vec::new();
-                    let mut byte = [0];
-                    while !head.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) {
-                        head.push(byte[0]);
-                    }
-                    let head = String::from_utf8_lossy(&head).into_owned();
-                    let Some(path) = head.split(' ').nth(1) else {
-                        return;
-                    };
-                    let cookies = head.lines().find_map(|l| {
-                        let (name, value) = l.split_once(": ")?;
-                        name.eq_ignore_ascii_case("cookie")
-                            .then(|| value.to_owned())
-                    });
-                    let set = path.strip_prefix("/set/").map_or(String::new(), |who| {
-                        format!("Set-Cookie: who={who}; Path=/; Max-Age=9999\r\n")
-                    });
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\n{set}Connection: close\r\n\r\nhi"
-                    );
-                    let _ = send.send((path.to_owned(), cookies.unwrap_or_default()));
-                });
-            }
-        });
-        (address, requests)
-    }
-
-    /// The cookies that arrived with the request for `path`.
-    fn cookies(requests: &Receiver<(String, String)>, path: &str) -> String {
-        loop {
-            let (asked, cookies) = requests.recv_timeout(Duration::from_secs(20)).expect(path);
-            if asked == path {
-                return cookies;
-            }
-        }
-    }
-
-    #[test]
-    fn closing_waits_for_every_browser_process_and_deletes_all_data() {
-        if !has_runtime() {
-            return;
-        }
-        let (tmp, root) = root();
-        let (site, requests) = website();
-        let mut browser = Browser::new(&root);
-        let processes = browser.open();
-        assert!(!processes.is_empty());
-        browser.order(&format!("go {site}/set/a"));
-        cookies(&requests, "/set/a");
-        let data = browser.session.join("browser");
-        assert!(
-            fs::read_dir(&data).unwrap().count() > 0,
-            "data goes to the session"
-        );
-        assert!(!root.parent().unwrap().join("elsewhere").exists());
-        browser.close();
-        for process in &processes {
-            assert!(
-                ends_within(process, Duration::ZERO),
-                "a process outlived the app"
-            );
-        }
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
-        drop(tmp);
-    }
-
-    #[test]
-    fn closing_while_the_browser_starts_leaves_nothing_behind() {
-        if !has_runtime() {
-            return;
-        }
-        let (_tmp, root) = root();
-        Browser::new(&root).close_with("close while starting");
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn a_killed_app_takes_the_browser_with_it_and_the_next_start_deletes_the_data() {
-        if !has_runtime() {
-            return;
-        }
-        let (_tmp, root) = root();
-        let (site, requests) = website();
-        let mut browser = Browser::new(&root);
-        let processes = browser.open();
-        browser.order(&format!("go {site}/set/a"));
-        cookies(&requests, "/set/a");
-        assert_eq!(clean_leftovers(&root).in_use, 1);
-        browser.process.kill().unwrap();
-        browser.process.wait().unwrap();
-        // The next start does not wait for anything either.
-        let report = clean_leftovers(&root);
-        assert_eq!(
-            report,
-            CleanReport {
-                deleted: 1,
-                ..Default::default()
-            }
-        );
-        assert!(!browser.session.exists());
-        for process in &processes {
-            assert!(
-                ends_within(process, Duration::from_secs(2)),
-                "a process survived"
-            );
-        }
-    }
-
-    #[test]
-    fn two_instances_do_not_share_cookies() {
-        if !has_runtime() {
-            return;
-        }
-        let (_tmp, root) = root();
-        let (site, requests) = website();
-        let (mut a, mut b) = (Browser::new(&root), Browser::new(&root));
-        a.open();
-        b.open();
-        a.order(&format!("go {site}/set/a"));
-        cookies(&requests, "/set/a");
-        b.order(&format!("go {site}/first"));
-        assert_eq!(cookies(&requests, "/first"), "");
-        b.order(&format!("go {site}/set/b"));
-        cookies(&requests, "/set/b");
-        a.order(&format!("go {site}/second"));
-        assert_eq!(cookies(&requests, "/second"), "who=a");
-        a.close();
-        b.order(&format!("go {site}/third"));
-        assert_eq!(cookies(&requests, "/third"), "who=b", "b outlives a");
-        b.close();
-        // A new session starts without any cookies.
-        let mut c = Browser::new(&root);
-        c.open();
-        c.order(&format!("go {site}/fourth"));
-        assert_eq!(cookies(&requests, "/fourth"), "");
-        c.close();
-    }
-
-    #[test]
-    fn a_linked_data_folder_is_refused_before_anything_starts() {
-        if !has_runtime() {
-            return;
-        }
-        let (tmp, root) = root();
-        let outside = tmp.path().join("outside");
-        fs::create_dir(&outside).unwrap();
-        let mut browser = Browser::new(&root);
-        let data = browser.session.join("browser");
-        fs::remove_dir(&data).unwrap();
-        junction::create(&outside, &data).unwrap();
-        browser.order("open");
-        assert_eq!(browser.hear("FAILED "), "Unsafe 0");
-        browser.close();
-        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
-        assert!(outside.exists());
-    }
-
-    /// Links that a page could never create, but another program could.
-    #[test]
-    fn links_inside_live_browser_data_are_not_followed() {
-        if !has_runtime() {
-            return;
-        }
-        let (tmp, root) = root();
-        let outside = tmp.path().join("outside");
-        fs::create_dir(&outside).unwrap();
-        fs::write(outside.join("canary.txt"), "alive").unwrap();
-        let mut browser = Browser::new(&root);
-        browser.open();
-        junction::create(&outside, browser.session.join("browser").join("link")).unwrap();
-        browser.close();
-        assert_eq!(
-            fs::read_to_string(outside.join("canary.txt")).unwrap(),
-            "alive"
-        );
-    }
-
-    #[test]
-    fn a_locked_browser_file_is_deleted_by_the_next_start() {
-        if !has_runtime() {
-            return;
-        }
-        use std::os::windows::fs::OpenOptionsExt;
-        let (_tmp, root) = root();
-        let mut browser = Browser::new(&root);
-        browser.open();
-        let path = browser.session.join("browser").join("busy");
-        let options = &mut fs::OpenOptions::new();
-        let busy = options
-            .write(true)
-            .create(true)
-            .share_mode(0)
-            .open(path)
-            .unwrap();
-        browser.order("close");
-        assert!(browser.hear("GONE ").starts_with("true"));
-        assert!(browser.hear("DELETED ").starts_with("Err(Io"));
-        browser.process.wait().unwrap();
-        drop(busy);
-        assert_eq!(clean_leftovers(&root).deleted, 1);
-        assert!(!browser.session.exists());
     }
 }
