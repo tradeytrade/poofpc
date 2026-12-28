@@ -20,6 +20,12 @@ This project follows [Semantic Versioning](https://semver.org).
 - English is now the only language. Accents and every other letter still work in everything you type.
 - Desktop icons use a second column when the window is low.
 
+### Fixed
+
+- Part of a session could stay on the disk forever if a program created a folder link that nobody may list, as Windows does
+  with `Content.IE5`. If the normal deletion fails, PoofPC now removes the folder links inside the session, never their
+  targets, and tries again. The same goes for a folder that you delete in the terminal or the explorer.
+
 ### Good to know
 
 - Version 0.1.0 does not clean up sessions left behind by 0.2.0 after a crash. Start 0.2.0 or later to delete them.

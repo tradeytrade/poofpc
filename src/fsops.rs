@@ -1,5 +1,6 @@
 //! File operations shared by the terminal and the explorer. Every function resolves its paths itself.
 
+use crate::links;
 use crate::session::with_retries;
 use crate::vpath::{self, PathError, VPath, is_reparse_point};
 use std::io::{Read, Write};
@@ -56,15 +57,24 @@ pub fn delete(root: &Path, path: &VPath, what: Delete) -> Result<(), FsError> {
     fs::symlink_metadata(vpath::resolve_entry(root, path)?)?;
     // Everything is checked again on every attempt, because the disk may change between them.
     let mut refused = None;
-    with_retries(|| {
-        delete_once(root, path, what).or_else(|e| match e {
-            FsError::Io(e) => Err(e),
-            other => {
-                refused = Some(other);
-                Ok(())
-            }
+    let mut delete = || {
+        with_retries(|| {
+            delete_once(root, path, what).or_else(|e| match e {
+                FsError::Io(e) => Err(e),
+                other => {
+                    refused = Some(other);
+                    Ok(())
+                }
+            })
         })
-    })?;
+    };
+    if let Err(failed) = delete() {
+        // Only inside the chosen folder: a link that cannot be listed may be what stopped it.
+        if what != Delete::Any || links::remove(root, path.parts()).unwrap_or(0) == 0 {
+            return Err(failed.into());
+        }
+        delete()?;
+    }
     match refused {
         None | Some(FsError::NotFound) => Ok(()),
         Some(e) => Err(e),
@@ -298,7 +308,7 @@ pub fn free_name(root: &Path, dir: &VPath, name: &str) -> Result<VPath, FsError>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::tests::symlink_file;
+    use crate::session::tests::{BETWEEN_ATTEMPTS, rename_between_attempts, symlink_file};
     use std::fs;
     use std::time::{Duration, Instant};
 
@@ -457,6 +467,58 @@ mod tests {
                 ));
             }
         }
+        f.assert_outside_intact();
+    }
+
+    #[test]
+    fn delete_removes_links_that_deny_listing_only_inside_the_chosen_folder() {
+        let f = fixture();
+        let other = links::tests::Outside::create(f.root.with_file_name("other"));
+        for name in ["chosen", "chosen too", "neighbour"] {
+            let dir = f.root.join("parent").join(name).join("deep");
+            fs::create_dir_all(&dir).unwrap();
+            links::tests::closed_link(&other.dir, &dir.join("outside"));
+            links::tests::closed_link(&f.root, &dir.join("up"));
+        }
+        // As the user may type it, in another case.
+        delete(&f.root, &v(r"PARENT\Chosen"), Delete::Any).unwrap();
+        assert!(!f.root.join(r"parent\chosen").exists());
+        for name in ["chosen too", "neighbour"] {
+            let dir = f.root.join("parent").join(name).join("deep");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        }
+        f.assert_outside_intact();
+        other.assert_intact();
+    }
+
+    #[test]
+    fn delete_only_looks_for_links_after_a_failure() {
+        let f = fixture();
+        fs::create_dir(f.root.join("a")).unwrap();
+        junction::create(&f.outside, f.root.join(r"a\jump")).unwrap();
+        links::tests::at_each_step(|_| panic!("nothing had failed"));
+        delete(&f.root, &v("a"), Delete::Any).unwrap();
+        assert!(!f.root.join("a").exists());
+        f.assert_outside_intact();
+    }
+
+    /// The first attempts fail because of the link. Meanwhile, its folder is replaced by a link to a
+    /// folder with the same names outside.
+    #[test]
+    fn delete_does_not_look_for_links_through_a_replaced_folder() {
+        let f = fixture();
+        let twin = f.outside.join("sub").join("jump");
+        links::tests::closed_link(&f.outside, &twin);
+        fs::create_dir_all(f.root.join(r"a\sub")).unwrap();
+        links::tests::closed_link(&f.outside, &f.root.join(r"a\sub\jump"));
+        std::thread::scope(|scope| {
+            let deletion = scope.spawn(|| delete(&f.root, &v(r"a\sub"), Delete::Any));
+            std::thread::sleep(BETWEEN_ATTEMPTS);
+            rename_between_attempts(&f.root.join("a"), &f.root.join("moved"));
+            junction::create(&f.outside, f.root.join("a")).unwrap();
+            assert!(deletion.join().unwrap().is_err());
+        });
+        assert!(links::tests::exists(&twin));
         f.assert_outside_intact();
     }
 

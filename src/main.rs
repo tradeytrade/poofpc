@@ -11,6 +11,7 @@ mod explorer;
 mod fsops;
 mod git;
 mod job;
+mod links;
 mod messages;
 mod pnpm;
 mod session;

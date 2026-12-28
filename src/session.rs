@@ -8,6 +8,7 @@
 //!     browser\         everything the web browser stores
 //! ```
 
+use crate::links;
 use crate::vpath::is_reparse_point;
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -192,14 +193,28 @@ fn verify_target(root: &Path, target: &Path) -> Result<(), Refusal> {
 /// the next start.
 fn delete_session(root: &Path, target: &Path) -> Result<(), Refusal> {
     verify_target(root, target)?;
-    let [files, browser] =
-        [FILES, BROWSER].map(|name| with_retries(|| fs::remove_dir_all(target.join(name))));
+    let [files, browser] = [FILES, BROWSER].map(|name| delete_tree(root, target, name));
     files?;
     browser?;
     with_retries(|| fs::remove_file(target.join(LOCK)))?;
     with_retries(|| fs::remove_file(target.join(MARKER)))?;
     with_retries(|| fs::remove_dir(target))?;
     Ok(())
+}
+
+/// Deletes `files` or `browser`. Only if that fails, removes the folder links inside it, never their
+/// targets, and tries once more.
+fn delete_tree(root: &Path, target: &Path, name: &str) -> Result<(), Refusal> {
+    let delete = || with_retries(|| fs::remove_dir_all(target.join(name)));
+    let Err(failed) = delete() else {
+        return Ok(());
+    };
+    // Time has passed, so everything that was true before is checked again.
+    verify_target(root, target)?;
+    if in_use(target) || links::remove(target, &[name]).unwrap_or(0) == 0 {
+        return Err(failed.into());
+    }
+    Ok(delete()?)
 }
 
 /// Antivirus and indexers hold files open for moments, so failures are retried for about 3 seconds.
@@ -235,6 +250,17 @@ pub mod tests {
                 false
             }
             Err(e) => panic!("CI must be able to create symlinks: {e}"),
+        }
+    }
+
+    /// The last pause of `with_retries` goes from 1.6 to 3.2 seconds after the start.
+    pub const BETWEEN_ATTEMPTS: Duration = Duration::from_millis(2000);
+
+    /// On a busy PC an attempt can still be running, and then its folder cannot be renamed yet.
+    pub fn rename_between_attempts(from: &Path, to: &Path) {
+        while fs::rename(from, to).is_err() {
+            assert!(from.exists(), "it was already deleted");
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -951,5 +977,182 @@ pub mod tests {
         fs::write(dir.join(BROWSER), "unexpected").unwrap();
         assert_eq!(clean_leftovers(&f.root).refused, 1);
         assert!(dir.join(BROWSER).is_file() && dir.join(MARKER).is_file());
+    }
+
+    /// Links that nobody may list, which stop `remove_dir_all`, with targets on both sides.
+    fn add_closed_links(f: &Fixture, session: &Path) -> links::tests::Outside {
+        let outside = links::tests::Outside::create(f.root.parent().unwrap().join("other"));
+        let cache = session.join(FILES).join("INetCache");
+        fs::create_dir_all(cache.join("IE")).unwrap();
+        fs::write(cache.join("IE").join("page.htm"), "x").unwrap();
+        links::tests::closed_link(&cache.join("IE"), &cache.join("Content.IE5"));
+        links::tests::closed_link(&outside.dir, &cache.join("outside"));
+        links::tests::closed_link(session, &cache.join("IE").join("up"));
+        let profile = session.join(BROWSER).join("profile");
+        fs::create_dir(&profile).unwrap();
+        links::tests::closed_link(&outside.dir, &profile.join("jump"));
+        assert!(fs::remove_dir_all(session.join(FILES)).is_err());
+        outside
+    }
+
+    #[test]
+    fn links_that_deny_listing_do_not_keep_a_session() {
+        let f = fixture();
+        let s = Session::create(&f.root).unwrap();
+        let dir = s.files().parent().unwrap().to_path_buf();
+        let outside = add_closed_links(&f, &dir);
+        s.close().unwrap();
+        assert!(!dir.exists());
+        outside.assert_intact();
+    }
+
+    #[test]
+    fn clean_leftovers_deletes_a_session_with_links_that_deny_listing() {
+        let f = fixture();
+        let dir = f.leftover();
+        let outside = add_closed_links(&f, &dir);
+        assert_eq!(clean_leftovers(&f.root).deleted, 1);
+        assert!(!dir.exists());
+        outside.assert_intact();
+    }
+
+    #[test]
+    fn links_are_only_looked_for_after_a_failure() {
+        let f = fixture();
+        let s = Session::create(&f.root).unwrap();
+        junction::create(&f.outside, s.files().join("jump")).unwrap();
+        links::tests::at_each_step(|_| panic!("nothing had failed"));
+        s.close().unwrap();
+        assert_eq!(fs::read_dir(&f.root).unwrap().count(), 0);
+        f.assert_outside_intact();
+    }
+
+    /// Both a link and a locked file: what is left keeps its marker, and the next start ends it.
+    #[test]
+    fn a_failed_second_try_ends_in_bounded_time_and_leaves_the_rest_for_the_next_start() {
+        let f = fixture();
+        let s = Session::create(&f.root).unwrap();
+        let dir = s.files().parent().unwrap().to_path_buf();
+        let outside = add_closed_links(&f, &dir);
+        fs::write(s.files().join("busy.txt"), "x").unwrap();
+        let handle = open_exclusively(&s.files().join("busy.txt"));
+        let start = Instant::now();
+        assert!(matches!(s.close(), Err(Refusal::Io(_))));
+        assert!(start.elapsed() < Duration::from_secs(15));
+        assert!(dir.join(MARKER).is_file(), "must stay recognisable");
+        drop(handle);
+        assert_eq!(clean_leftovers(&f.root).deleted, 1);
+        assert!(!dir.exists());
+        outside.assert_intact();
+    }
+
+    /// The first attempts take about 3 seconds. What was true before them may not be any more.
+    #[test]
+    fn every_check_is_repeated_before_removing_links() {
+        type Change = fn(&Path) -> Option<File>;
+        let changes: [Change; 4] = [
+            |dir| File::create_new(dir.join("unexpected.txt")).ok(),
+            |dir| {
+                fs::remove_file(dir.join(MARKER)).unwrap();
+                None
+            },
+            |dir| {
+                let lock = File::open(dir.join(LOCK)).unwrap();
+                lock.try_lock().unwrap();
+                Some(lock)
+            },
+            // `sessions` becomes a link to the place it was moved to.
+            |dir| {
+                let (root, moved) = (dir.parent().unwrap(), dir.ancestors().nth(3).unwrap());
+                let moved = moved.join("moved");
+                rename_between_attempts(root, &moved);
+                junction::create(&moved, root).unwrap();
+                None
+            },
+        ];
+        std::thread::scope(|scope| {
+            for change in changes {
+                scope.spawn(move || {
+                    let f = fixture();
+                    let dir = f.leftover();
+                    let target = f.outside.join("sub");
+                    let links = [FILES, BROWSER].map(|name| dir.join(name).join("closed"));
+                    for link in &links {
+                        links::tests::closed_link(&target, link);
+                    }
+                    let _held = std::thread::scope(|scope| {
+                        let deletion = scope.spawn(|| delete_session(&f.root, &dir));
+                        std::thread::sleep(BETWEEN_ATTEMPTS);
+                        let held = change(&dir);
+                        assert!(deletion.join().unwrap().is_err());
+                        held
+                    });
+                    assert!(links.iter().all(|link| links::tests::exists(link)));
+                    f.assert_outside_intact();
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_files_folder_replaced_by_a_link_that_denies_listing_is_not_followed() {
+        let f = fixture();
+        let dir = f.leftover();
+        let outside = add_closed_links(&f, &dir);
+        fs::rename(dir.join(FILES), f.root.parent().unwrap().join("moved")).unwrap();
+        links::tests::closed_link(&outside.dir, &dir.join(FILES));
+        assert_eq!(clean_leftovers(&f.root).deleted, 0);
+        assert!(dir.join(MARKER).is_file());
+        outside.assert_intact();
+    }
+
+    /// Not a test by itself: cleans up until half of the links are gone, and waits to be killed.
+    #[test]
+    fn helper_clean_half() {
+        if let Some(root) = std::env::var_os("POOFPC_TEST_HALF") {
+            let mut links = 0;
+            links::tests::at_each_step(move |step| {
+                links += usize::from(step == links::Step::Remove);
+                if links == 3 {
+                    println!("\nHALF");
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+            });
+            clean_leftovers(Path::new(&root));
+        }
+    }
+
+    #[test]
+    fn a_cleanup_killed_halfway_is_finished_by_the_next_start() {
+        let f = fixture();
+        let dir = f.leftover();
+        let outside = links::tests::Outside::create(f.root.parent().unwrap().join("other"));
+        let links: Vec<_> = (0..5)
+            .map(|i| dir.join(FILES).join(format!("{i}")))
+            .collect();
+        for link in &links {
+            links::tests::closed_link(&outside.dir, link);
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "session::tests::helper_clean_half"])
+            .arg("--nocapture")
+            .env("POOFPC_TEST_HALF", &f.root)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let half = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .map_while(Result::ok)
+            .any(|l| l == "HALF");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(half, "the cleanup never got to the links");
+        assert!(dir.join(MARKER).is_file(), "must stay recognisable");
+        let left = links.iter().filter(|l| links::tests::exists(l)).count();
+        assert_eq!(left, 3);
+        outside.assert_intact();
+        assert_eq!(clean_leftovers(&f.root).deleted, 1);
+        assert!(!dir.exists());
+        outside.assert_intact();
     }
 }
