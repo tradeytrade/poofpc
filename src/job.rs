@@ -228,6 +228,29 @@ pub mod tests {
             .collect()
     }
 
+    /// What Windows answers about the family, to explain a list that is unexpectedly empty.
+    pub fn describe_family() -> String {
+        let family = FAMILY.get().unwrap();
+        let mut list = [0usize; 65];
+        // SAFETY: the job handle is valid, and the pointer and size describe `list`.
+        let asked = check(unsafe {
+            QueryInformationJobObject(
+                family.handle.as_raw_handle(),
+                JobObjectBasicProcessIdList,
+                list.as_mut_ptr().cast(),
+                size_of_val(&list) as u32,
+                std::ptr::null_mut(),
+            )
+        });
+        let ids = list[1..].iter().filter(|id| **id != 0);
+        let members: Vec<_> = ids.map(|id| (*id, family.contains(*id as u32))).collect();
+        format!(
+            "{asked:?}, counts {:x}, members {members:?}, this is {}",
+            list[0],
+            std::process::id()
+        )
+    }
+
     /// A handle that only allows waiting for the process.
     pub fn watch(id: u32) -> OwnedHandle {
         // SAFETY: the result is checked and nothing else owns it.

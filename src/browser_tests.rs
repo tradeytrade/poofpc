@@ -82,6 +82,19 @@ fn helper_browser() {
             announced = e.is_ready() || e.failure().is_some();
             if e.is_ready() {
                 let ids: Vec<_> = family_ids().iter().map(u32::to_string).collect();
+                if ids.is_empty() {
+                    // Never right. This tells a crash from processes that are not in the family.
+                    let before = job::tests::describe_family();
+                    let end = Instant::now() + Duration::from_secs(3);
+                    while Instant::now() < end {
+                        handle_messages();
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    let failure = browser.engine.as_ref().unwrap().failure();
+                    let after = job::tests::describe_family();
+                    println!("FAILED ready without processes: {before}; {failure:?}; {after}");
+                    return;
+                }
                 println!("READY {}", ids.join(" "));
             } else if let Some(failure) = e.failure() {
                 println!("FAILED {failure:?} {}", family_ids().len());
