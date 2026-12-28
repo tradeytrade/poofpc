@@ -18,6 +18,7 @@ mod text_field;
 mod text_view;
 mod theme;
 mod vpath;
+mod webview;
 
 use eframe::egui;
 use lang::Lang;

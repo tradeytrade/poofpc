@@ -11,6 +11,9 @@ publish = false
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "system_fonts"] }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 uuid = { version = "1.30", features = ["v4"] }
+webview2-com = "0.39"
+# The version that webview2-com is built on.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com"] }
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Globalization",

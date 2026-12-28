@@ -5,6 +5,7 @@
 //!     lock             held open and locked while the session is running
 //!     poofpc-session   marker: "PoofPC created this folder"
 //!     files\           what the user sees as C:\
+//!     browser\         everything the web browser stores
 //! ```
 
 use crate::vpath::is_reparse_point;
@@ -18,6 +19,7 @@ use uuid::Uuid;
 const MARKER: &str = "poofpc-session";
 const LOCK: &str = "lock";
 const FILES: &str = "files";
+const BROWSER: &str = "browser";
 
 pub struct Session {
     root: PathBuf,
@@ -76,6 +78,7 @@ impl Session {
         File::create_new(dir.join(MARKER))?;
         let files = dir.join(FILES);
         fs::create_dir(&files)?;
+        fs::create_dir(dir.join(BROWSER))?;
         Ok(Self {
             root,
             dir,
@@ -86,6 +89,11 @@ impl Session {
 
     pub fn files(&self) -> &Path {
         &self.files
+    }
+
+    /// Where the browser keeps its data. The user's own files never go here.
+    pub fn browser(&self) -> PathBuf {
+        self.dir.join(BROWSER)
     }
 
     /// Releases the lock and deletes the session.
@@ -169,19 +177,25 @@ fn verify_target(root: &Path, target: &Path) -> Result<(), Refusal> {
     }
     for entry in fs::read_dir(target)? {
         let name = entry?.file_name();
-        if ![FILES, LOCK, MARKER].iter().any(|known| name == *known) {
+        if ![FILES, BROWSER, LOCK, MARKER]
+            .iter()
+            .any(|known| name == *known)
+        {
             return Err(Refusal::UnexpectedContent);
         }
     }
     Ok(())
 }
 
-/// Only `files` is deleted recursively. The marker goes last, so that an interrupted deletion is
-/// still recognised and finished by the next start.
+/// Only `files` and `browser` are deleted recursively, and a problem with one does not keep the
+/// other. The marker goes last, so that an interrupted deletion is still recognised and finished by
+/// the next start.
 fn delete_session(root: &Path, target: &Path) -> Result<(), Refusal> {
     verify_target(root, target)?;
-    let files = target.join(FILES);
-    with_retries(|| fs::remove_dir_all(&files))?;
+    let [files, browser] =
+        [FILES, BROWSER].map(|name| with_retries(|| fs::remove_dir_all(target.join(name))));
+    files?;
+    browser?;
     with_retries(|| fs::remove_file(target.join(LOCK)))?;
     with_retries(|| fs::remove_file(target.join(MARKER)))?;
     with_retries(|| fs::remove_dir(target))?;
@@ -785,5 +799,132 @@ pub mod tests {
 
     fn dir_file(session: &Path) -> PathBuf {
         session.join(FILES).join("precious.txt")
+    }
+
+    /// Something like what the browser engine leaves behind.
+    fn browse(session: &Session) -> PathBuf {
+        let profile = session.browser().join("EBWebView").join("Default");
+        fs::create_dir_all(profile.join("Cache")).unwrap();
+        fs::write(profile.join("Cookies"), "secret").unwrap();
+        fs::write(profile.join("Cache").join("data_0"), "x").unwrap();
+        profile
+    }
+
+    #[test]
+    fn create_makes_an_empty_browser_folder_next_to_the_files() {
+        let f = fixture();
+        let s = Session::create(&f.root).unwrap();
+        assert!(s.browser().is_dir());
+        assert_eq!(s.browser().parent(), s.files().parent());
+        assert_eq!(fs::read_dir(s.browser()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn close_deletes_the_browser_data() {
+        let f = fixture();
+        let s = Session::create(&f.root).unwrap();
+        browse(&s);
+        let dir = s.dir.clone();
+        s.close().unwrap();
+        assert!(!dir.exists());
+        f.assert_outside_intact();
+    }
+
+    #[test]
+    fn clean_leftovers_deletes_browser_data_and_spares_a_live_browser() {
+        let f = fixture();
+        let live = Session::create(&f.root).unwrap();
+        let cookies = browse(&live).join("Cookies");
+        let dead = Session::create(&f.root).unwrap();
+        browse(&dead);
+        let dead_dir = dead.dir.clone();
+        drop(dead);
+        let report = clean_leftovers(&f.root);
+        assert_eq!((report.deleted, report.in_use), (1, 1));
+        assert!(!dead_dir.exists() && cookies.exists());
+    }
+
+    /// Sessions from version 0.1.0 have no `browser` folder.
+    #[test]
+    fn clean_leftovers_deletes_sessions_without_a_browser_folder() {
+        let f = fixture();
+        let dir = f.leftover();
+        fs::remove_dir(dir.join(BROWSER)).unwrap();
+        assert_eq!(clean_leftovers(&f.root).deleted, 1);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn deletion_does_not_follow_links_inside_the_browser_data() {
+        let f = fixture();
+        let s = Session::create(&f.root).unwrap();
+        let profile = browse(&s);
+        junction::create(&f.outside, profile.join("junction")).unwrap();
+        symlink_file(&f.outside.join("canary.txt"), &profile.join("symlink"));
+        let dir = s.dir.clone();
+        s.close().unwrap();
+        assert!(!dir.exists());
+        f.assert_outside_intact();
+    }
+
+    #[test]
+    fn deletion_does_not_follow_a_browser_folder_replaced_by_a_junction() {
+        for by_the_next_start in [false, true] {
+            let f = fixture();
+            let s = Session::create(&f.root).unwrap();
+            let dir = s.dir.clone();
+            fs::remove_dir(s.browser()).unwrap();
+            junction::create(&f.outside, s.browser()).unwrap();
+            if by_the_next_start {
+                drop(s);
+                assert_eq!(clean_leftovers(&f.root).deleted, 1);
+            } else {
+                s.close().unwrap();
+            }
+            assert!(!dir.exists());
+            f.assert_outside_intact();
+        }
+    }
+
+    #[test]
+    fn a_locked_browser_file_delays_deletion_and_the_next_clean_finishes_it() {
+        let f = fixture();
+        let s = Session::create(&f.root).unwrap();
+        let handle = open_exclusively(&browse(&s).join("Cookies"));
+        fs::write(s.files().join("mine.txt"), "x").unwrap();
+        let dir = s.dir.clone();
+        let start = Instant::now();
+        assert!(matches!(s.close(), Err(Refusal::Io(_))));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(dir.join(MARKER).is_file(), "must stay recognisable");
+        assert!(
+            !dir.join(FILES).exists(),
+            "one folder must not keep the other"
+        );
+        drop(handle);
+        assert_eq!(clean_leftovers(&f.root).deleted, 1);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_locked_user_file_does_not_keep_the_browser_data() {
+        let f = fixture();
+        let s = Session::create(&f.root).unwrap();
+        browse(&s);
+        fs::write(s.files().join("busy.txt"), "x").unwrap();
+        let _handle = open_exclusively(&s.files().join("busy.txt"));
+        let dir = s.dir.clone();
+        assert!(matches!(s.close(), Err(Refusal::Io(_))));
+        assert!(!dir.join(BROWSER).exists() && dir.join(MARKER).is_file());
+    }
+
+    #[test]
+    fn a_browser_entry_that_is_not_a_folder_is_never_deleted_with_its_session() {
+        let f = fixture();
+        let dir = f.leftover();
+        fs::remove_dir(dir.join(BROWSER)).unwrap();
+        fs::write(dir.join(BROWSER), "unexpected").unwrap();
+        assert_eq!(clean_leftovers(&f.root).refused, 1);
+        assert!(dir.join(BROWSER).is_file() && dir.join(MARKER).is_file());
     }
 }
