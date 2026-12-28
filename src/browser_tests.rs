@@ -84,6 +84,10 @@ fn helper_browser() {
                 let ids: Vec<_> = family_ids().iter().map(u32::to_string).collect();
                 if ids.is_empty() {
                     // Never right. This tells a crash from processes that are not in the family.
+                    println!(
+                        "ORIGIN {}",
+                        origin(browser.engine.as_ref().unwrap().process())
+                    );
                     let before = job::tests::describe_family();
                     let end = Instant::now() + Duration::from_secs(3);
                     while Instant::now() < end {
@@ -161,6 +165,20 @@ fn helper_browser() {
     }
 }
 
+/// Every browser process on this PC with its parent, to find out where `id` comes from.
+fn origin(id: Option<u32>) -> String {
+    let script = "$all = Get-CimInstance Win32_Process; \
+        $all | ? Name -like 'msedge*' | % { $p = $_.ParentProcessId; \
+        $parent = $all | ? ProcessId -eq $p; \
+        \"$($_.ProcessId) from $p $($parent.Name) at $($_.CreationDate.ToString('HH:mm:ss.fff')) \" + \
+        \"session $($_.SessionId): $($_.CommandLine)\" } | Out-String -Width 4000";
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-Command", script])
+        .output();
+    let output = String::from_utf8_lossy(&output.unwrap().stdout).replace(['\r', '\n'], " ## ");
+    format!("{id:?}: {output}")
+}
+
 /// One frame of an app that consists of the browser window, and maybe something above it.
 fn frame(ctx: &Context, browser: &mut Browser, machine: &Machine, tasks: &Tasks, covered: bool) {
     let input = egui::RawInput {
@@ -227,6 +245,9 @@ impl Helper {
         let line = self.lines.find_map(|l| {
             let other = ["READY ", "FAILED "].contains(&what)
                 && (l.starts_with("READY ") || l.starts_with("FAILED "));
+            if l.starts_with("ORIGIN ") {
+                eprintln!("{l}");
+            }
             let heard = l.strip_prefix(what).map(str::to_owned);
             assert!(heard.is_some() || !other, "expected {what}, got {l}");
             heard

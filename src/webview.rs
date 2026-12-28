@@ -153,6 +153,15 @@ impl Engine {
         matches!(&*self.0.state.borrow(), State::Ready(_))
     }
 
+    /// The main process of the browser. It starts all the others.
+    #[cfg(test)]
+    pub fn process(&self) -> Option<u32> {
+        let mut id = 0;
+        // SAFETY: a plain getter whose result outlives the call.
+        self.view(|v| unsafe { v.page.BrowserProcessId(&mut id) })?;
+        Some(id)
+    }
+
     pub fn events(&self) -> Vec<Event> {
         self.0.events.take()
     }
