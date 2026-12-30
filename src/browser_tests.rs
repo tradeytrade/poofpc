@@ -13,6 +13,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Windows 11 and CI have WebView2, so there these tests must run.
 pub fn has_runtime() -> bool {
@@ -323,8 +324,27 @@ impl Drop for Helper {
     }
 }
 
-fn root() -> (tempfile::TempDir, PathBuf) {
-    let tmp = tempfile::tempdir().unwrap();
+/// Tests with a browser take turns. Each one starts several processes that write a lot to the disk when
+/// they start and end, and on a slow disk that many at once do not end in the time they get.
+pub fn take_turn() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The folder of one test, which also holds its turn.
+struct Folder(
+    tempfile::TempDir,
+    #[expect(dead_code)] MutexGuard<'static, ()>,
+);
+
+impl Folder {
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+fn root() -> (Folder, PathBuf) {
+    let tmp = Folder(tempfile::tempdir().unwrap(), take_turn());
     let root = fs::canonicalize(tmp.path())
         .unwrap()
         .join("PoofPC")

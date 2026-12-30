@@ -2,7 +2,7 @@
 //! helper process without a visible window, as in real use.
 
 use crate::app::App;
-use crate::browser::engine_tests::{has_runtime, hidden_window};
+use crate::browser::engine_tests::{has_runtime, hidden_window, take_turn};
 use crate::job::tests::{ends_within, family_ids, watch};
 use crate::restart::Sessions;
 use crate::settings::{Settings, Store};
@@ -188,6 +188,7 @@ fn run(mode: &str) {
     if !has_runtime() {
         return;
     }
+    let _turn = take_turn();
     let tmp = tempfile::tempdir().unwrap();
     let home = fs::canonicalize(tmp.path()).unwrap().join("PoofPC");
     let mut child = Command::new(std::env::current_exe().unwrap())
