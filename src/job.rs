@@ -10,10 +10,13 @@ use std::ptr::null;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+use windows_sys::Win32::Foundation::{FILETIME, WAIT_OBJECT_0};
 use windows_sys::Win32::System::JobObjects::*;
+use windows_sys::Win32::System::ProcessStatus::{
+    K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+};
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess, OpenProcess,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess, GetProcessTimes, OpenProcess,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     QueryFullProcessImageNameW, ResumeThread, TerminateProcess, WaitForSingleObject,
 };
@@ -171,16 +174,79 @@ fn open_process(id: u32) -> Option<OwnedHandle> {
     }
 }
 
+/// The processes of a session that is being replaced while PoofPC goes on.
+#[derive(Default)]
+pub struct Leaving(HashMap<u32, OwnedHandle>);
+
+/// Everything in the family except this process, and everything that was cancelled. Call it when the
+/// old session has been told to stop and before the next one starts anything.
+pub fn leave() -> Leaving {
+    let mut leaving = Leaving::default();
+    if let Some(family) = FAMILY.get() {
+        leaving.0.extend(family.others(&leaving.0));
+    }
+    leaving.add_cancelled();
+    leaving
+}
+
+impl Leaving {
+    /// Processes that were cancelled a moment later than the rest.
+    pub fn add_cancelled(&mut self) {
+        // The list keeps its own handles, because the browser of the next session may need them.
+        for (id, process) in ENDING.lock().unwrap().iter() {
+            if let Ok(process) = process.try_clone() {
+                self.0.insert(*id, process);
+            }
+        }
+    }
+
+    /// A process of the old browser, as the browser itself has just reported it.
+    pub fn add_browser(&mut self, id: u32) {
+        if let Some(process) = open_process(id).filter(is_browser) {
+            self.0.insert(id, process);
+        }
+    }
+
+    pub fn add(&mut self, others: Leaving) {
+        self.0.extend(others.0);
+    }
+
+    /// Makes `all_ended` and `end_family` wait for these too.
+    pub fn expect(&self) {
+        let mut ending = ENDING.lock().unwrap();
+        for (id, process) in &self.0 {
+            if let Ok(process) = process.try_clone() {
+                ending.insert(*id, process);
+            }
+        }
+    }
+
+    /// Like `end_family`, but only for these processes.
+    pub fn end(mut self, patience: Duration) -> bool {
+        wait_for_end(&mut self.0, patience, |_| {})
+    }
+}
+
 /// Waits until the rest of the family and all cancelled and expected processes have exited, and
 /// ends whatever is left after `patience`. Returns whether all of it is gone.
 pub fn end_family(patience: Duration) -> bool {
-    let start = Instant::now();
     let mut known = std::mem::take(&mut *ENDING.lock().unwrap());
-    loop {
+    wait_for_end(&mut known, patience, |known| {
         if let Some(family) = FAMILY.get() {
-            let processes = family.others(&known);
+            let processes = family.others(known);
             known.extend(processes);
         }
+    })
+}
+
+fn wait_for_end(
+    known: &mut HashMap<u32, OwnedHandle>,
+    patience: Duration,
+    look_for_more: impl Fn(&mut HashMap<u32, OwnedHandle>),
+) -> bool {
+    let start = Instant::now();
+    loop {
+        look_for_more(known);
         known.retain(|_, process| !has_ended(process));
         if known.is_empty() {
             return true;
@@ -198,7 +264,64 @@ pub fn end_family(patience: Duration) -> bool {
     }
 }
 
+/// What some processes use together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// The processor time since they started.
+    pub cpu: Duration,
+    /// Memory that they do not share, in bytes.
+    pub memory: u64,
+}
+
+fn usage<'a>(processes: impl Iterator<Item = &'a OwnedHandle>) -> Usage {
+    let mut sum = Usage::default();
+    for process in processes {
+        let one = usage_of(process.as_raw_handle());
+        sum.cpu += one.cpu;
+        sum.memory += one.memory;
+    }
+    sum
+}
+
+fn usage_of(process: std::os::windows::io::RawHandle) -> Usage {
+    let mut times = [FILETIME::default(); 4];
+    let [created, exited, kernel, user] = &mut times;
+    let mut memory = PROCESS_MEMORY_COUNTERS_EX::default();
+    let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    // SAFETY: the handle is valid, and all pointers refer to live values of the given size. After a
+    // failure they stay zero.
+    unsafe {
+        GetProcessTimes(process, created, exited, kernel, user);
+        K32GetProcessMemoryInfo(process, (&raw mut memory).cast(), size);
+    }
+    let ticks = |t: &FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    Usage {
+        cpu: Duration::from_nanos((ticks(kernel) + ticks(user)) * 100),
+        memory: memory.PrivateUsage as u64,
+    }
+}
+
+/// What PoofPC itself uses.
+pub fn own_usage() -> Usage {
+    // SAFETY: no arguments; this pseudo handle is always valid.
+    usage_of(unsafe { GetCurrentProcess() })
+}
+
+/// What all processes of the browser use.
+pub fn browser_usage() -> Usage {
+    let Some(family) = FAMILY.get() else {
+        return Usage::default();
+    };
+    let processes = family.others(&HashMap::new());
+    usage(processes.iter().map(|p| &p.1).filter(|p| is_browser(p)))
+}
+
 impl Job {
+    /// What the processes that are running now use.
+    pub fn usage(&self) -> Usage {
+        usage(self.others(&HashMap::new()).iter().map(|p| &p.1))
+    }
+
     /// Opens the processes in the job, except this one and those already `known`.
     fn others(&self, known: &HashMap<u32, OwnedHandle>) -> Vec<(u32, OwnedHandle)> {
         #[repr(C)]
@@ -313,6 +436,24 @@ pub mod tests {
         assert!(end_family(Duration::ZERO), "there is no family yet");
         found_family().unwrap();
         found_family().unwrap();
+        if task == "leave" {
+            let cancelled = Job::new().unwrap();
+            let mut stopped = cancelled.spawn(&mut sleeper()).unwrap();
+            let mut old = sleeper().spawn().unwrap();
+            cancelled.cancel();
+            let leaving = leave();
+            // This one belongs to the next session.
+            let mut new = sleeper().spawn().unwrap();
+            assert!(leaving.end(Duration::from_millis(200)));
+            assert!(stopped.try_wait().unwrap().is_some());
+            assert!(old.try_wait().unwrap().is_some());
+            assert!(new.try_wait().unwrap().is_none(), "the new session was hit");
+            assert_eq!(family_ids(), [new.id()]);
+            assert!(end_family(Duration::ZERO));
+            assert!(new.try_wait().unwrap().is_some());
+            println!("ENDED");
+            return;
+        }
         if task == "cancel" {
             for _ in 0..200 {
                 let job = Job::new().unwrap();
@@ -373,6 +514,13 @@ pub mod tests {
     }
 
     #[test]
+    fn leaving_ends_the_old_processes_and_spares_the_new_ones() {
+        let (mut parent, mut lines) = family("leave");
+        assert!(lines.any(|l| l == "ENDED"));
+        assert!(parent.wait().unwrap().success());
+    }
+
+    #[test]
     fn processes_of_a_cancelled_job_are_waited_for_until_they_have_ended() {
         let (mut parent, mut lines) = family("cancel");
         assert!(lines.any(|l| l == "ENDED"));
@@ -387,7 +535,7 @@ pub mod tests {
         }
     }
 
-    fn sleeper() -> Command {
+    pub fn sleeper() -> Command {
         let mut c = Command::new(std::env::current_exe().unwrap());
         c.args(["--exact", "job::tests::helper_sleep"])
             .env("POOFPC_TEST_SLEEP", "1")
@@ -417,6 +565,23 @@ pub mod tests {
         let mut child = job.spawn(&mut c).unwrap();
         assert!(exits_soon(&mut child));
         assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn usage_counts_the_children_of_a_job() {
+        let job = Job::new().unwrap();
+        assert_eq!(job.usage(), Usage::default());
+        let mut child = job.spawn(&mut sleeper()).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let used = job.usage();
+        assert!(
+            used.memory > 100_000 && used.cpu < Duration::from_secs(60),
+            "{used:?}"
+        );
+        assert!(own_usage().memory > 100_000);
+        job.cancel();
+        assert!(exits_soon(&mut child));
+        assert_eq!(job.usage(), Usage::default());
     }
 
     #[test]

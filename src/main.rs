@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod archive;
 mod browser;
 mod clock;
 mod command_line;
@@ -10,24 +11,35 @@ mod downloads;
 mod explorer;
 mod fsops;
 mod git;
+mod help;
 mod job;
 mod links;
 mod messages;
+mod network;
+mod notepad;
 mod pnpm;
+mod processes;
+mod restart;
 mod session;
+mod settings;
+mod settings_window;
 mod shell;
+mod start_menu;
+mod task_manager;
 mod tasks;
 mod terminal;
+mod text;
 mod text_field;
 mod text_view;
 mod theme;
 mod vpath;
 mod webview;
 
-use browser::Browser;
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use session::Session;
+use restart::Sessions;
+use settings::Store;
+use std::sync::Arc;
 
 fn main() {
     if let Err(message) = run() {
@@ -37,23 +49,19 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
-    let session = session::sessions_root(std::env::var_os("LOCALAPPDATA"))
+    let (sessions, settings) = session::sessions_root(std::env::var_os("LOCALAPPDATA"))
         .and_then(|root| {
-            let session = Session::create(&root)?;
+            let sessions = Sessions::start(&root)?;
+            let settings = root.parent().map(|app| Store::new(app.to_owned()));
             std::thread::spawn(move || session::clean_leftovers(&root));
-            Ok(session)
+            Ok((Arc::new(sessions), settings.unwrap_or_default()))
         })
         .map_err(|e| {
             let text = "PoofPC could not create its session folder.";
             format!("{text}\n{}", messages::io_error(&e))
         })?;
-    let machine = shell::Machine {
-        root: session.files().to_owned(),
-        address: shell::random_address(),
-        git: git::find(),
-    };
+    let git = git::find();
 
-    let data = session.browser();
     let parent = |cc: &eframe::CreationContext| match cc.window_handle().ok()?.as_raw() {
         RawWindowHandle::Win32(window) => Some(window.hwnd.get()),
         _ => None,
@@ -70,12 +78,13 @@ fn run() -> Result<(), String> {
         centered: true,
         ..Default::default()
     };
+    let used = sessions.clone();
     let result = eframe::run_native(
         "PoofPC",
         options,
         Box::new(|cc| {
             #[allow(unused_mut)]
-            let mut app = app::App::new(&cc.egui_ctx, machine, Browser::new(parent(cc), data));
+            let mut app = app::App::new(&cc.egui_ctx, used, settings, git, parent(cc));
             #[cfg(feature = "dev")]
             dev::attach(&mut app);
             Ok(Box::new(app))
@@ -85,7 +94,7 @@ fn run() -> Result<(), String> {
     // The window is gone and all tasks are cancelled. The browser needs a moment to exit. If a file
     // is still locked after that, the next start finishes the deletion.
     job::end_family(std::time::Duration::from_secs(10));
-    let _ = session.close();
+    sessions.finish();
     result.map_err(|e| {
         let text = "PoofPC could not open its window. It needs OpenGL 2.1 or newer.";
         format!("{text}\n{e}")

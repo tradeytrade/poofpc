@@ -105,7 +105,7 @@ impl Session {
 }
 
 /// Fails unless `path` is an actual folder rather than a link to one.
-fn real_dir(path: &Path) -> io::Result<()> {
+pub fn real_dir(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if is_reparse_point(&meta) || !meta.is_dir() {
         return Err(io::Error::other("the PoofPC data folder is a link"));

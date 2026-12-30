@@ -2,6 +2,31 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
+## [0.3.0] - Unreleased
+
+### Added
+
+- 35 new terminal commands, among them `grep`, `sort`, `more`, `zip`, `unzip`, `curl`, `ping`, `tasklist` and `hash`. The [README](README.md#commands) lists them all.
+- Pipes between text commands, `&&`, `>` and `>>` for every text command, wildcards, and variables with `set`.
+- `help` groups commands by category. `help <command>` and `<command> /?` show examples, and a typing mistake gets a suggestion.
+- A start menu with app search, Settings, Restart and Shut down.
+- Restart: erases the session and shows a clean desktop at once, without closing the app.
+- Notepad, which edits text files and warns before unsaved text is lost.
+- A task manager for what runs inside PoofPC, with CPU, memory and End task.
+- Settings: user name, wallpaper, accent color and which apps are on the desktop, on the taskbar and open at startup. They are
+  the only thing kept after closing, in `%LOCALAPPDATA%\PoofPC\settings.json`.
+- Select all in the right-click menu of text fields.
+
+### Changed
+
+- Text files open in Notepad instead of a read-only viewer.
+- The prompt of the terminal starts with the user name.
+- The logo in the taskbar opens the start menu instead of About.
+
+### Fixed
+
+- A browser download could, rarely, show "Cancelled" and stop although nobody had cancelled it.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added
@@ -52,5 +77,6 @@ First release.
 - Right-clicking the empty part of the terminal did nothing.
 - Ctrl+C in the text viewer emptied the clipboard when nothing was selected.
 
+[0.3.0]: https://github.com/tradeytrade/poofpc/releases/tag/v0.3.0
 [0.2.0]: https://github.com/tradeytrade/poofpc/releases/tag/v0.2.0
 [0.1.0]: https://github.com/tradeytrade/poofpc/releases/tag/v0.1.0

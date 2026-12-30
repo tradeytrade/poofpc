@@ -2,9 +2,10 @@
 
 use crate::links;
 use crate::session::with_retries;
+use crate::text;
 use crate::vpath::{self, PathError, VPath, is_reparse_point};
 use std::io::{Read, Write};
-use std::os::windows::fs::FileTypeExt;
+use std::os::windows::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
@@ -44,6 +45,7 @@ impl From<io::Error> for FsError {
         match e.kind() {
             io::ErrorKind::NotFound => FsError::NotFound,
             io::ErrorKind::DirectoryNotEmpty => FsError::NotEmpty,
+            io::ErrorKind::AlreadyExists => FsError::Exists,
             _ => FsError::Io(e),
         }
     }
@@ -212,6 +214,92 @@ pub fn write(root: &Path, path: &VPath, text: &str, append: bool) -> Result<(), 
         options.write(true).truncate(true);
     }
     Ok(options.open(real)?.write_all(text.as_bytes())?)
+}
+
+/// Opens a file for reading.
+pub fn open(root: &Path, path: &VPath) -> Result<fs::File, FsError> {
+    let real = vpath::resolve(root, path)?;
+    if fs::symlink_metadata(&real)?.is_dir() {
+        return Err(FsError::IsFolder);
+    }
+    Ok(fs::File::open(real)?)
+}
+
+/// Creates a file that must not exist yet, and opens it for writing.
+pub fn create_file(root: &Path, path: &VPath) -> Result<fs::File, FsError> {
+    let real = writable(root, path)?;
+    if exists(&real) {
+        return Err(FsError::Exists);
+    }
+    Ok(fs::File::create_new(real)?)
+}
+
+/// Creates an empty file, or gives an existing one the current date.
+pub fn touch(root: &Path, path: &VPath) -> Result<(), FsError> {
+    match create_file(root, path) {
+        Err(FsError::Exists) => {
+            let real = writable(root, path)?;
+            if real.is_dir() {
+                return Err(FsError::IsFolder);
+            }
+            let file = fs::OpenOptions::new().write(true).open(real)?;
+            Ok(file.set_modified(SystemTime::now())?)
+        }
+        created => created.map(drop),
+    }
+}
+
+/// The Windows attributes of an item. A link is not followed.
+pub fn attributes(root: &Path, path: &VPath) -> Result<u32, FsError> {
+    let real = vpath::resolve_entry(root, path)?;
+    Ok(fs::symlink_metadata(real)?.file_attributes())
+}
+
+/// Visits everything below a folder, each folder before its contents. Links are visited, not followed.
+/// `each` decides whether to go into a folder.
+pub fn walk<E: From<FsError>>(
+    root: &Path,
+    folder: &VPath,
+    cancel: &AtomicBool,
+    each: &mut dyn FnMut(&VPath, &Entry) -> Result<bool, E>,
+) -> Result<(), E> {
+    let mut pending = vec![folder.clone()];
+    while let Some(folder) = pending.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(FsError::Cancelled.into());
+        }
+        let mut entries = list(root, &folder)?;
+        sort(&mut entries, SortBy::Name, false);
+        let mut folders = Vec::new();
+        for entry in &entries {
+            // Names that PoofPC cannot handle, such as those of other programs, are left alone.
+            let Ok(path) = folder.child(&entry.name) else {
+                continue;
+            };
+            if each(&path, entry)? && entry.is_dir {
+                folders.push(path);
+            }
+        }
+        pending.extend(folders.into_iter().rev());
+    }
+    Ok(())
+}
+
+pub fn has_wildcard(input: &str) -> bool {
+    input.contains(['*', '?'])
+}
+
+/// The items that fit a path whose last part has `*` or `?`, sorted. Links are left out: they have to
+/// be named.
+pub fn expand(root: &Path, cwd: &VPath, input: &str) -> Result<Vec<(VPath, Entry)>, FsError> {
+    let split = input.rfind(['\\', '/']).map_or(0, |i| i + 1);
+    let (folder, pattern) = input.split_at(split);
+    let folder = cwd.join(folder)?;
+    let mut entries = list(root, &folder)?;
+    entries.retain(|e| !e.is_link && text::fits(pattern, &e.name));
+    sort(&mut entries, SortBy::Name, false);
+    let item = |e: Entry| Some((folder.child(&e.name).ok()?, e));
+    Ok(entries.into_iter().filter_map(item).collect())
 }
 
 /// Reads at most `limit` bytes. The flag tells whether the file is longer than that.
@@ -405,6 +493,108 @@ mod tests {
         delete(&f.root, &v(r"full\sub"), Delete::EmptyFolder).unwrap();
         delete(&f.root, &v("a.txt"), Delete::File).unwrap();
         assert!(!f.root.join(r"full\sub").exists() && !f.root.join("a.txt").exists());
+    }
+
+    #[test]
+    fn wildcards_only_match_in_the_last_part_and_skip_links() {
+        let f = fixture();
+        fs::create_dir_all(f.root.join(r"a\sub.txt")).unwrap();
+        for name in ["a.txt", "B.TXT", "c.md", r"a\d.txt"] {
+            fs::write(f.root.join(name), "").unwrap();
+        }
+        junction::create(&f.outside, f.root.join("jump.txt")).unwrap();
+        let expand = |input: &str| {
+            let found = expand(&f.root, &VPath::default(), input)?;
+            let names: Vec<_> = found.iter().map(|(p, _)| p.to_string()).collect();
+            Ok::<_, FsError>(names.join(" "))
+        };
+        assert_eq!(expand("*.txt").unwrap(), r"C:\a.txt C:\B.TXT");
+        assert_eq!(expand(r"a\*").unwrap(), r"C:\a\sub.txt C:\a\d.txt");
+        assert_eq!(expand("?.md").unwrap(), r"C:\c.md");
+        assert_eq!(expand("*.zip").unwrap(), "");
+        for input in [
+            r"..\*",
+            r"*\x*",
+            r"jump.txt\*",
+            r"D:\*",
+            r"\\server\share\*",
+            r"C:\..\*",
+        ] {
+            assert!(expand(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn touch_creates_or_updates_but_never_changes_content() {
+        let f = fixture();
+        touch(&f.root, &v("new.txt")).unwrap();
+        assert_eq!(fs::read(f.root.join("new.txt")).unwrap(), b"");
+        let old = f.root.join("old.txt");
+        fs::write(&old, "content").unwrap();
+        let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let file = fs::File::options().write(true).open(&old).unwrap();
+        file.set_modified(long_ago).unwrap();
+        drop(file);
+        touch(&f.root, &v("old.txt")).unwrap();
+        assert_eq!(fs::read(&old).unwrap(), b"content");
+        assert!(fs::metadata(&old).unwrap().modified().unwrap() > long_ago);
+        fs::create_dir(f.root.join("dir")).unwrap();
+        assert!(matches!(touch(&f.root, &v("dir")), Err(FsError::IsFolder)));
+        assert!(matches!(
+            touch(&f.root, &v(r".git\config")),
+            Err(FsError::GitInternal)
+        ));
+    }
+
+    #[test]
+    fn nothing_new_is_created_or_read_through_a_link() {
+        let f = fixture();
+        junction::create(&f.outside, f.root.join("jump")).unwrap();
+        for path in [r"jump\canary.txt", r"jump\new.txt", "jump"] {
+            assert!(create_file(&f.root, &v(path)).is_err(), "{path}");
+            assert!(touch(&f.root, &v(path)).is_err(), "{path}");
+            assert!(open(&f.root, &v(path)).is_err(), "{path}");
+        }
+        if symlink_file(&f.outside.join("canary.txt"), &f.root.join("s")) {
+            assert!(create_file(&f.root, &v("s")).is_err());
+            assert!(touch(&f.root, &v("s")).is_err());
+            assert!(open(&f.root, &v("s")).is_err());
+        }
+        assert_eq!(fs::read_dir(&f.outside).unwrap().count(), 2);
+        f.assert_outside_intact();
+        assert!(attributes(&f.root, &v(r"jump\canary.txt")).is_err());
+        assert_ne!(attributes(&f.root, &v("jump")).unwrap() & 0x400, 0);
+    }
+
+    #[test]
+    fn walking_shows_links_without_following_them() {
+        let f = fixture();
+        fs::create_dir_all(f.root.join(r"a\b")).unwrap();
+        fs::write(f.root.join(r"a\b\x.txt"), "").unwrap();
+        fs::write(f.root.join("z.txt"), "").unwrap();
+        junction::create(&f.outside, f.root.join(r"a\jump")).unwrap();
+        let mut seen = Vec::new();
+        let never = AtomicBool::new(false);
+        let mut each = |path: &VPath, _: &Entry| {
+            seen.push(path.to_string());
+            Ok::<_, FsError>(true)
+        };
+        walk(&f.root, &VPath::default(), &never, &mut each).unwrap();
+        assert_eq!(
+            seen,
+            [
+                r"C:\a",
+                r"C:\z.txt",
+                r"C:\a\b",
+                r"C:\a\jump",
+                r"C:\a\b\x.txt"
+            ]
+        );
+        never.store(true, Ordering::Relaxed);
+        let stopped = walk(&f.root, &VPath::default(), &never, &mut |_, _| {
+            Ok::<_, FsError>(true)
+        });
+        assert!(matches!(stopped, Err(FsError::Cancelled)));
     }
 
     #[test]

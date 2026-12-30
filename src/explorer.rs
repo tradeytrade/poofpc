@@ -1,12 +1,12 @@
 //! The file explorer window. Folders are read, sorted and changed on background threads only.
 
+use crate::clock;
 use crate::fsops::{self, Delete, Entry, FsError, SortBy};
 use crate::shell::{self, Machine};
 use crate::tasks::{Task, Tasks};
 use crate::text_field;
 use crate::theme::{self, Glyph, Icon};
 use crate::vpath::VPath;
-use crate::{clock, vpath};
 use eframe::egui::{self, Align2, FontId, Key, Modifiers, Rect, Sense, Ui, pos2, vec2};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -625,7 +625,7 @@ impl Explorer {
         let selected = self.selected.contains(&entry.name);
         if selected {
             ui.painter()
-                .rect_filled(rect.shrink(1.0), 5, theme::SELECTION);
+                .rect_filled(rect.shrink(1.0), 5, theme::selection());
         } else if response.hovered() {
             ui.painter().rect_filled(rect.shrink(1.0), 5, theme::RAISED);
         }
@@ -835,24 +835,6 @@ impl Columns {
     }
 }
 
-/// Reads a text file for the viewer in the background.
-pub fn load_text(
-    machine: &Machine,
-    tasks: &Tasks,
-    path: VPath,
-) -> Option<Task<Result<(String, bool), FsError>>> {
-    const LIMIT: u64 = 1 << 20;
-    let root = machine.root.clone();
-    tasks
-        .start(move |_, emit| {
-            let result = vpath::resolve(&root, &path)
-                .map_err(FsError::Path)
-                .and_then(|_| fsops::read_text(&root, &path, LIMIT));
-            emit(result);
-        })
-        .ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -864,11 +846,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         std::fs::create_dir(root.join("a")).unwrap();
-        let machine = Machine {
-            root: root.clone(),
-            address: shell::random_address(),
-            git: None,
-        };
+        let machine = Machine::new(root.clone(), None);
         let tasks = Tasks::new(egui::Context::default());
         let mut explorer = Explorer::new();
         let settle = |explorer: &mut Explorer, version| {

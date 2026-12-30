@@ -2,19 +2,19 @@
 
 **Download `PoofPC.exe` and run it.** There is nothing to install and no admin rights are needed.
 
-New in 0.2.0:
+New in 0.3.0:
 
-- `pnpm install`, `start`, `dev`, `build`, `test` and `run <script>`, with your installed Node and pnpm. The page of a local
-  server opens by itself, and the taskbar can open or stop it.
-- A disposable browser. Its data is deleted with everything else.
-- English is now the only language.
+- A terminal with over 50 commands, pipes, `&&`, wildcards and help with examples.
+- A start menu, and **Restart** for a clean session without closing the app.
+- Notepad and a task manager.
+- Settings for your name, wallpaper, colors and apps.
 
 **Good to know:**
 
+- Settings are the only thing kept after closing. They are in `%LOCALAPPDATA%\PoofPC\settings.json`, which you can delete.
 - Project code runs on your real PC with access to your files. PoofPC does not isolate it, so
   [only use projects you trust](https://github.com/tradeytrade/poofpc#how-pnpm-runs).
-- The browser is not anonymous: websites still see your real IP address.
-- Version 0.1.0 does not clean up sessions left behind by 0.2.0. If PoofPC 0.2.0 is killed, start 0.2.0 again to delete them.
+- The browser, `curl` and `ping` are not anonymous: the other side still sees your real IP address.
 
 The file is not signed, so Windows SmartScreen may show a warning. You can compare its SHA-256 with `PoofPC.exe.sha256`:
 

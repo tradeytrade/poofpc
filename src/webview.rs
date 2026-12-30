@@ -3,7 +3,7 @@
 //! Everything here runs on the UI thread, which also delivers WebView2's callbacks. They only take
 //! notes in `events`; `browser` acts on them.
 
-use crate::job;
+use crate::job::{self, Leaving};
 use crate::vpath::is_reparse_point;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -137,6 +137,7 @@ fn may_open(address: &str, part_of_page: bool) -> bool {
 
 impl Engine {
     /// Starts the engine inside the window `parent`, with all its data in the folder `data`.
+    /// If programs that were told to end are still ending, it starts right after them.
     pub fn start(parent: isize, data: &Path, wake: impl Fn(Duration) + 'static) -> Self {
         let engine = Engine(Rc::new(Shared {
             parent: HWND(parent as *mut _),
@@ -148,7 +149,12 @@ impl Engine {
             events: RefCell::default(),
             loading: Cell::new(false),
         }));
-        engine.0.start();
+        if job::all_ended() {
+            engine.0.start();
+        } else {
+            engine.0.leaving.set(Some(Instant::now()));
+            (engine.0.wake)(Duration::ZERO);
+        }
         engine
     }
 
@@ -328,22 +334,42 @@ impl Engine {
         }
     }
 
+    fn is_starting(&self) -> bool {
+        self.0.leaving.get().is_none() && matches!(&*self.0.state.borrow(), State::Starting)
+    }
+
     /// Closes the page and asks the engine's processes to exit. `job::end_family` waits for them.
-    pub fn close(self) {
+    pub fn close(self) -> Leaving {
         // An engine that is still starting would go on starting processes, so let it finish first.
         let end = Instant::now() + Duration::from_secs(15);
-        let starting =
-            || self.0.leaving.get().is_none() && matches!(&*self.0.state.borrow(), State::Starting);
-        while starting() && Instant::now() < end {
+        while self.is_starting() && Instant::now() < end {
             handle_messages();
             std::thread::sleep(Duration::from_millis(5));
         }
+        self.end()
+    }
+
+    /// Like `close`, but never waits. An engine that is still starting has to be asked again later.
+    pub fn retire(&self) -> Option<Leaving> {
+        (!self.is_starting()).then(|| self.end())
+    }
+
+    /// Returns the processes that are now ending.
+    fn end(&self) -> Leaving {
         let state = self.0.state.replace(State::Closed);
         self.0.events.take();
+        let mut processes = Leaving::default();
         if let State::Ready(view) = state {
+            for id in view.processes() {
+                processes.add_browser(id);
+            }
             // SAFETY: called on the thread that created the controller.
             let _ = unsafe { view.controller.Close() };
         }
+        if self.0.leaving.take().is_some() {
+            processes.add_cancelled();
+        }
+        processes
     }
 }
 

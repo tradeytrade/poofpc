@@ -15,7 +15,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 
 /// Windows 11 and CI have WebView2, so there these tests must run.
-fn has_runtime() -> bool {
+pub fn has_runtime() -> bool {
     let found = runtime().is_some();
     assert!(
         found || std::env::var_os("CI").is_none(),
@@ -24,7 +24,7 @@ fn has_runtime() -> bool {
     found
 }
 
-fn hidden_window() -> isize {
+pub fn hidden_window() -> isize {
     use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_OVERLAPPEDWINDOW};
     let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
     let null = std::ptr::null_mut;
@@ -63,11 +63,7 @@ fn helper_browser() {
             send.send(line).unwrap();
         }
     });
-    let machine = Machine {
-        root: session.files().to_owned(),
-        address: shell::random_address(),
-        git: None,
-    };
+    let machine = Machine::new(session.files().to_owned(), None);
     let ctx = Context::default();
     let tasks = Tasks::new(ctx.clone());
     let mut browser = Browser::new(Some(hidden_window()), session.browser());

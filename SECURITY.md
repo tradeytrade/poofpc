@@ -37,6 +37,25 @@ PoofPC limits accidents, not malicious code:
   the PC can also apply here and change how it behaves.
 - It opens only `http` and `https`. It denies permissions, and never opens or runs a download.
 
+### What the terminal does
+
+- Every command except `git` and `pnpm` is part of PoofPC. It never starts `cmd.exe`, PowerShell or a Windows tool, and
+  `start` opens files only in Notepad, whatever they are.
+- `systeminfo`, `whoami`, `hostname`, `set`, `tasklist`, `netstat` and `ipconfig` do not show anything of your real PC.
+  Made-up values are labelled as simulated.
+- `ping`, `nslookup` and `curl` do use your real network, so the other side sees your real IP address. `ping` and
+  `nslookup` refuse private addresses and local names. `curl` only sends GET requests to `http` and `https` addresses,
+  without cookies or Windows credentials. It can reach servers on your PC and your local network, like the browser.
+- `unzip` checks the whole archive before it writes anything. It refuses links, names that would leave the folder, and zip
+  bombs, and it only unpacks into a new folder.
+- `taskkill` and the task manager only know what PoofPC started. They cannot list or end anything else.
+
+### What stays on your PC
+
+Only `%LOCALAPPDATA%\PoofPC\settings.json`: your user name for PoofPC, wallpaper, accent color and app lists. It never
+contains history, paths, addresses or files. A damaged file, or a link in its place, is ignored. Delete the file to
+remove it.
+
 ## What to report
 
 These would be security problems, and reports are welcome:
@@ -46,6 +65,10 @@ These would be security problems, and reports are welcome:
 - Anything makes PoofPC or Git run a program without a `pnpm` command that you typed.
 - The allowlists for Git or pnpm can be bypassed, or a script receives one of your environment variables.
 - A process started by PoofPC keeps running after it ends, without trying to escape on purpose.
+- A command shows data of your real PC, such as its name, its user, its addresses, its environment variables or its
+  programs.
+- An archive or a download writes outside the session, or anything from a session ends up in `settings.json`.
+- Restart, `taskkill` or the task manager ends something that PoofPC did not start.
 - A page can read files, or make the browser open something other than `http` and `https`.
 
 ## Reporting

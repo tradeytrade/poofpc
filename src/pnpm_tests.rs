@@ -5,7 +5,7 @@ use crate::job::{
     tests::{ends_within, family_ids, watch},
 };
 use crate::session::{CleanReport, Session, clean_leftovers};
-use crate::shell::{self, Event, Machine, Shell};
+use crate::shell::{Env, Event, Machine, Shell};
 use crate::vpath::VPath;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -25,11 +25,7 @@ fn helper_pnpm() {
     };
     let session = Session::create(Path::new(&root)).unwrap();
     println!("\nSESSION {}", session.files().parent().unwrap().display());
-    let machine = Machine {
-        root: session.files().to_owned(),
-        address: shell::random_address(),
-        git: None,
-    };
+    let machine = Machine::new(session.files().to_owned(), None);
     // Like the app: only the running command keeps its job open.
     let mut running = Weak::<Job>::new();
     let mut cwd = VPath::default().join("project").unwrap();
@@ -51,13 +47,7 @@ fn helper_pnpm() {
                         _ => {}
                     };
                     let (machine, job) = (&machine, &job);
-                    Shell {
-                        machine,
-                        job,
-                        cwd,
-                        emit,
-                    }
-                    .run(&line);
+                    Shell::new(machine, job, cwd, Env::default(), emit).run(&line);
                     println!("DONE");
                 });
             }

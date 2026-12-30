@@ -10,10 +10,9 @@ pub fn show(
     text: &mut String,
     add: impl FnOnce(&mut Ui, TextEdit) -> Response,
 ) -> Response {
-    let ctx = ui.ctx().clone();
-    let focused = ctx.memory(|m| m.has_focus(id));
+    let focused = ui.memory(|m| m.has_focus(id));
     if focused {
-        ctx.input_mut(|i| {
+        ui.input_mut(|i| {
             for event in &mut i.events {
                 if let Event::Paste(pasted) = event {
                     *pasted = one_line(pasted);
@@ -21,6 +20,20 @@ pub fn show(
             }
         });
     }
+    with_menu(ui, id, text, |ui, text| {
+        add(ui, TextEdit::singleline(text).id(id))
+    })
+}
+
+/// Adds the right-click menu to any text field.
+pub fn with_menu(
+    ui: &mut Ui,
+    id: Id,
+    text: &mut String,
+    add: impl FnOnce(&mut Ui, &mut String) -> Response,
+) -> Response {
+    let ctx = ui.ctx().clone();
+    let focused = ctx.memory(|m| m.has_focus(id));
 
     // egui moves the cursor on a right-click. Keep the selection instead, for Copy and Paste.
     let kept_id = id.with("selection before the menu");
@@ -28,7 +41,7 @@ pub fn show(
         let kept = focused.then(|| range(&ctx, id)).flatten();
         ctx.data_mut(|d| d.insert_temp(kept_id, kept));
     }
-    let response = add(ui, TextEdit::singleline(text).id(id));
+    let response = add(ui, text);
     let menu_open = response.context_menu_opened();
     if menu_open || response.secondary_clicked() || ctx.input(|i| i.pointer.secondary_down()) {
         let kept = ctx.data(|d| d.get_temp::<Option<CCursorRange>>(kept_id));
@@ -49,6 +62,10 @@ pub fn show(
         }
         if ui.button("Paste").clicked() {
             request_paste(&ctx);
+            ui.close();
+        }
+        if ui.button("Select all").clicked() {
+            select_all(&ctx, id, text);
             ui.close();
         }
     });

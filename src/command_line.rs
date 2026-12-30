@@ -1,4 +1,7 @@
-//! Splits a typed line into a command, its arguments and an optional `>` or `>>` target.
+//! Splits a typed line into commands joined by `&&` and `|`, with an optional `>` or `>>` target.
+
+/// Longer lines are refused.
+pub const LONGEST: usize = 32 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct CommandLine {
@@ -6,6 +9,12 @@ pub struct CommandLine {
     pub args: Vec<String>,
     /// Everything after the name as typed, without the redirection. For `echo`.
     pub text: String,
+}
+
+/// Commands that hand their output to the next one. The last one may write it to a file.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Pipeline {
+    pub commands: Vec<CommandLine>,
     pub redirect: Option<Redirect>,
 }
 
@@ -18,20 +27,104 @@ pub struct Redirect {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ParseError {
     UnclosedQuote,
-    Unsupported(char),
+    Unsupported(&'static str),
     BadRedirect,
+    /// There is nothing before or after `|` or `&&`.
+    MissingCommand,
+    TooLong,
 }
 
-/// Returns `None` for a blank line.
-pub fn parse(line: &str) -> Result<Option<CommandLine>, ParseError> {
-    let (command, redirect) = split_redirect(line)?;
-    let command = command.trim();
+/// The pipelines of a line, to be run one after another while they succeed. None for a blank line.
+pub fn parse(line: &str) -> Result<Vec<Pipeline>, ParseError> {
+    if line.len() > LONGEST {
+        return Err(ParseError::TooLong);
+    }
+    if line.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut pipelines = Vec::new();
+    let mut commands = Vec::new();
+    let mut rest = line;
+    loop {
+        let (text, operator, after) = split(rest)?;
+        match operator {
+            Operator::Pipe => commands.push(command(text)?.ok_or(ParseError::MissingCommand)?),
+            Operator::Redirect { append } => {
+                commands.push(command(text)?.ok_or(ParseError::BadRedirect)?);
+                let (target, next, after) = split(after)?;
+                let mut target = words(target)?;
+                if target.len() != 1 || !matches!(next, Operator::And | Operator::End) {
+                    return Err(ParseError::BadRedirect);
+                }
+                pipelines.push(Pipeline {
+                    commands: std::mem::take(&mut commands),
+                    redirect: Some(Redirect {
+                        append,
+                        target: target.remove(0),
+                    }),
+                });
+                if next == Operator::End {
+                    return Ok(pipelines);
+                }
+                rest = after;
+                continue;
+            }
+            Operator::And | Operator::End => {
+                commands.push(command(text)?.ok_or(ParseError::MissingCommand)?);
+                pipelines.push(Pipeline {
+                    commands: std::mem::take(&mut commands),
+                    redirect: None,
+                });
+                if operator == Operator::End {
+                    return Ok(pipelines);
+                }
+            }
+        }
+        rest = after;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operator {
+    Pipe,
+    And,
+    Redirect { append: bool },
+    End,
+}
+
+/// The text up to the first operator outside quotes, that operator, and what follows it.
+fn split(line: &str) -> Result<(&str, Operator, &str), ParseError> {
+    let mut quoted = false;
+    for (i, c) in line.char_indices() {
+        let rest = &line[i..];
+        let (operator, length) = match c {
+            '"' => {
+                quoted = !quoted;
+                continue;
+            }
+            _ if quoted => continue,
+            '|' if rest.starts_with("||") => return Err(ParseError::Unsupported("||")),
+            '|' => (Operator::Pipe, 1),
+            '&' if rest.starts_with("&&") && !rest.starts_with("&&&") => (Operator::And, 2),
+            '&' => return Err(ParseError::Unsupported("&")),
+            '<' => return Err(ParseError::Unsupported("<")),
+            '>' if rest.starts_with(">>") => (Operator::Redirect { append: true }, 2),
+            '>' => (Operator::Redirect { append: false }, 1),
+            _ => continue,
+        };
+        return Ok((&line[..i], operator, &rest[length..]));
+    }
+    if quoted {
+        return Err(ParseError::UnclosedQuote);
+    }
+    Ok((line, Operator::End, ""))
+}
+
+fn command(text: &str) -> Result<Option<CommandLine>, ParseError> {
+    let command = text.trim();
     let mut args = words(command)?;
     if args.is_empty() {
-        return match redirect {
-            None => Ok(None),
-            Some(_) => Err(ParseError::BadRedirect),
-        };
+        return Ok(None);
     }
     let mut name = args.remove(0).to_lowercase();
     let typed_name = command.find(char::is_whitespace).unwrap_or(command.len());
@@ -46,44 +139,7 @@ pub fn parse(line: &str) -> Result<Option<CommandLine>, ParseError> {
         text = command[2..].to_owned();
         name.truncate(2);
     }
-    Ok(Some(CommandLine {
-        name,
-        args,
-        text,
-        redirect,
-    }))
-}
-
-fn split_redirect(line: &str) -> Result<(&str, Option<Redirect>), ParseError> {
-    let mut quoted = false;
-    for (i, c) in line.char_indices() {
-        match c {
-            '"' => quoted = !quoted,
-            '|' | '&' | '<' if !quoted => return Err(ParseError::Unsupported(c)),
-            '>' if !quoted => {
-                let rest = &line[i + 1..];
-                let append = rest.starts_with('>');
-                let mut target = split_target(rest.strip_prefix('>').unwrap_or(rest))?;
-                if target.len() != 1 {
-                    return Err(ParseError::BadRedirect);
-                }
-                let target = target.remove(0);
-                return Ok((&line[..i], Some(Redirect { append, target })));
-            }
-            _ => {}
-        }
-    }
-    if quoted {
-        return Err(ParseError::UnclosedQuote);
-    }
-    Ok((line, None))
-}
-
-fn split_target(text: &str) -> Result<Vec<String>, ParseError> {
-    match split_redirect(text)? {
-        (text, None) => words(text),
-        _ => Err(ParseError::BadRedirect),
-    }
+    Ok(Some(CommandLine { name, args, text }))
 }
 
 fn words(text: &str) -> Result<Vec<String>, ParseError> {
@@ -111,14 +167,30 @@ fn words(text: &str) -> Result<Vec<String>, ParseError> {
 mod tests {
     use super::*;
 
+    /// A line with a single command.
     fn ok(line: &str) -> CommandLine {
-        parse(line).unwrap().unwrap()
+        let mut pipeline = parse(line).unwrap().pop().unwrap();
+        assert_eq!((pipeline.commands.len(), pipeline.redirect), (1, None));
+        pipeline.commands.remove(0)
+    }
+
+    /// The commands of a line, as in "name(arg,arg) | name() && name()".
+    fn shape(line: &str) -> String {
+        let pipelines = parse(line).unwrap();
+        let command = |c: &CommandLine| format!("{}({})", c.name, c.args.join(","));
+        let pipeline = |p: &Pipeline| {
+            let commands: Vec<_> = p.commands.iter().map(command).collect();
+            let to = p.redirect.as_ref().map(|r| format!(" > {}", r.target));
+            commands.join(" | ") + &to.unwrap_or_default()
+        };
+        let pipelines: Vec<_> = pipelines.iter().map(pipeline).collect();
+        pipelines.join(" && ")
     }
 
     #[test]
     fn blank_lines_are_no_command() {
-        assert_eq!(parse(""), Ok(None));
-        assert_eq!(parse("  \t "), Ok(None));
+        assert_eq!(parse(""), Ok(vec![]));
+        assert_eq!(parse("  \t "), Ok(vec![]));
     }
 
     #[test]
@@ -126,7 +198,6 @@ mod tests {
         let c = ok("  COPY  Read.me   B ");
         assert_eq!(c.name, "copy");
         assert_eq!(c.args, ["Read.me", "B"]);
-        assert_eq!(c.redirect, None);
     }
 
     #[test]
@@ -153,11 +224,17 @@ mod tests {
             (r#"echo hi > "my file.txt" "#, "hi", false, "my file.txt"),
             ("echo > a.txt", "", false, "a.txt"),
         ] {
-            let c = ok(line);
-            assert_eq!(c.name, "echo", "{line}");
-            assert_eq!(c.text, text, "{line}");
+            let mut pipelines = parse(line).unwrap();
+            assert_eq!(pipelines.len(), 1, "{line}");
+            let pipeline = pipelines.remove(0);
+            assert_eq!(pipeline.commands[0].name, "echo", "{line}");
+            assert_eq!(pipeline.commands[0].text, text, "{line}");
             let target = target.to_string();
-            assert_eq!(c.redirect, Some(Redirect { append, target }), "{line}");
+            assert_eq!(
+                pipeline.redirect,
+                Some(Redirect { append, target }),
+                "{line}"
+            );
         }
     }
 
@@ -182,15 +259,61 @@ mod tests {
     }
 
     #[test]
-    fn pipes_chains_and_input_redirection_are_refused_outside_quotes() {
-        for (line, c) in [
-            ("dir | more", '|'),
-            ("a & b", '&'),
-            ("a && b", '&'),
-            ("type < x", '<'),
+    fn pipes_and_chains_split_a_line() {
+        for (line, want) in [
+            ("dir | more", "dir() | more()"),
+            ("dir|sort /r|head 3", "dir() | sort(/r) | head(3)"),
+            ("mkdir a && cd a", "mkdir(a) && cd(a)"),
+            ("cd..&&dir", "cd(..) && dir()"),
+            ("a x | b > f.txt && c", "a(x) | b() > f.txt && c()"),
+            (r#"find "a && b | c" x"#, "find(a && b | c,x)"),
         ] {
-            assert_eq!(parse(line), Err(ParseError::Unsupported(c)), "{line}");
+            assert_eq!(shape(line), want, "{line}");
         }
+    }
+
+    #[test]
+    fn a_missing_command_is_an_error() {
+        for line in [
+            "| more",
+            "dir |",
+            "dir | | more",
+            "&& a",
+            "a &&",
+            "a && && b",
+            "a && | b",
+        ] {
+            assert_eq!(parse(line), Err(ParseError::MissingCommand), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_redirection_must_end_its_pipeline() {
+        assert_eq!(parse("a > x | b"), Err(ParseError::BadRedirect));
+        assert_eq!(parse("a && > x"), Err(ParseError::BadRedirect));
+        assert_eq!(shape("a > x && b >> y"), "a() > x && b() > y");
+    }
+
+    #[test]
+    fn other_operators_are_refused_outside_quotes() {
+        for (line, operator) in [
+            ("a & b", "&"),
+            ("a || b", "||"),
+            ("type < x", "<"),
+            ("a &&& b", "&"),
+        ] {
+            assert_eq!(
+                parse(line),
+                Err(ParseError::Unsupported(operator)),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn very_long_lines_are_refused() {
+        assert_eq!(parse(&"x".repeat(LONGEST + 1)), Err(ParseError::TooLong));
+        assert!(parse(&"x".repeat(LONGEST)).is_ok());
     }
 
     #[test]
