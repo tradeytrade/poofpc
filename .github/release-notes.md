@@ -9,6 +9,8 @@ New in 0.3.0:
 - Notepad and a task manager.
 - Settings for your name, wallpaper, colors and apps.
 
+Fixed: in 0.2.0, a browser download could, rarely, show "Cancelled" and stop although nobody had cancelled it.
+
 **Good to know:**
 
 - Settings are the only thing kept after closing. They are in `%LOCALAPPDATA%\PoofPC\settings.json`, which you can delete.
