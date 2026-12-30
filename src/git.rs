@@ -452,7 +452,7 @@ pub fn hide_real_path(line: &str, root: &Path) -> String {
 
 const LOW_DISK: u64 = 2 << 30;
 
-fn free_disk_space(path: &Path) -> Option<u64> {
+pub fn free_disk_space(path: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();

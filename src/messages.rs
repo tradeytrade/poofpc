@@ -1,8 +1,10 @@
 //! What the errors say to the user.
 
+use crate::archive::ArchiveError;
 use crate::command_line::ParseError;
 use crate::fsops::FsError;
 use crate::git::Refusal;
+use crate::network::NetError;
 use crate::pnpm;
 use crate::vpath::PathError;
 use std::fmt::{Display, Formatter, Result};
@@ -57,8 +59,69 @@ impl Display for ParseError {
         match self {
             ParseError::UnclosedQuote => f.write_str("A quote is not closed."),
             ParseError::Unsupported(c) => write!(f, "'{c}' is not supported here."),
-            ParseError::BadRedirect => f.write_str("Write one file name after > or >>."),
+            ParseError::BadRedirect => {
+                f.write_str("Write one file name after > or >>, at the end.")
+            }
+            ParseError::MissingCommand => {
+                f.write_str("A command is missing before or after | or &&.")
+            }
+            ParseError::TooLong => f.write_str("The line is too long."),
         }
+    }
+}
+
+impl Display for ArchiveError {
+    fn fmt(&self, f: &mut Formatter) -> Result {
+        f.write_str(match self {
+            ArchiveError::Fs(e) => return e.fmt(f),
+            ArchiveError::Name(name) => {
+                return write!(f, "Refused: \"{}\" is not a safe name.", shown(name));
+            }
+            ArchiveError::Link(name) => {
+                return write!(
+                    f,
+                    "Refused: \"{}\" is a link or a special file.",
+                    shown(name)
+                );
+            }
+            ArchiveError::Damaged => {
+                "The archive is damaged, or not a zip file that PoofPC can read."
+            }
+            ArchiveError::Encrypted => "Archives with a password are not supported.",
+            ArchiveError::TooMany => "Refused: too many files. The limit is 50,000.",
+            ArchiveError::TooLarge => {
+                "Refused: too large. The limit is 1 GB for an archive and 2 GB for its contents."
+            }
+            ArchiveError::Bomb => "Refused: it looks like a zip bomb.",
+            ArchiveError::DiskFull => "There is not enough free space on the disk.",
+        })
+    }
+}
+
+/// A name from outside, without anything that could disturb the message.
+fn shown(name: &str) -> String {
+    name.chars().filter(|c| !c.is_control()).take(80).collect()
+}
+
+impl Display for NetError {
+    fn fmt(&self, f: &mut Formatter) -> Result {
+        f.write_str(match self {
+            NetError::Url => "Only http and https addresses without a user name can be opened.",
+            NetError::Host => {
+                "Write a public name such as example.com. Local names are not shown here."
+            }
+            NetError::Private => "Addresses of private networks are not shown here.",
+            NetError::NotFound => "The name was not found.",
+            NetError::NoConnection => "The server could not be reached.",
+            NetError::Timeout => "The server did not answer in time.",
+            NetError::Secure => "The server's certificate is not trusted.",
+            NetError::TooLarge(limit) => {
+                return write!(f, "Stopped: it is larger than {} MB.", limit >> 20);
+            }
+            NetError::Cancelled => "Cancelled.",
+            NetError::Fs(e) => return e.fmt(f),
+            NetError::Other(code) => return write!(f, "The network reported error {code}."),
+        })
     }
 }
 

@@ -5,7 +5,7 @@ use eframe::egui;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// At most 30 screen updates per second come from background work.
 const UPDATE_INTERVAL: Duration = Duration::from_millis(33);
@@ -86,6 +86,23 @@ impl Tasks {
         Ok(task)
     }
 
+    /// Waits until every task has ended. Returns whether that happened in time.
+    pub fn wait(&self, patience: Duration) -> bool {
+        let start = Instant::now();
+        loop {
+            let mut running = self.running.lock().unwrap();
+            running.retain(|job| job.strong_count() > 0);
+            if running.is_empty() {
+                return true;
+            }
+            drop(running);
+            if start.elapsed() > patience {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     pub fn cancel_all(&self) {
         for job in self.running.lock().unwrap().iter() {
             if let Some(job) = job.upgrade() {
@@ -105,12 +122,18 @@ impl<E> Task<E> {
             done,
         )
     }
+
+    /// The only event of a task that reports one at its end. Stays empty until the task has ended, so
+    /// that the event cannot get lost if it arrives a moment earlier.
+    pub fn result(&self) -> Option<Option<E>> {
+        let done = self.shared.done.load(Ordering::Acquire);
+        done.then(|| self.shared.pending.lock().unwrap().pop())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     fn collect<E>(task: &Task<E>) -> Vec<E> {
         let end = Instant::now() + Duration::from_secs(10);
@@ -132,6 +155,29 @@ mod tests {
             .start(|_, emit| (0..20_000).for_each(&mut *emit))
             .unwrap();
         assert!(collect(&task).into_iter().eq(0..20_000));
+    }
+
+    #[test]
+    fn a_result_that_arrives_before_the_end_is_not_lost() {
+        let tasks = Tasks::new(egui::Context::default());
+        let (reported, has_reported) = std::sync::mpsc::channel();
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        let task = tasks.start(move |_, emit| {
+            emit("saved");
+            reported.send(()).unwrap();
+            let _ = wait.recv();
+        });
+        let task = task.unwrap();
+        has_reported.recv().unwrap();
+        assert_eq!(task.result(), None);
+        drop(go_on);
+        let start = Instant::now();
+        loop {
+            if let Some(result) = task.result() {
+                break assert_eq!(result, Some("saved"));
+            }
+            assert!(start.elapsed() < Duration::from_secs(10));
+        }
     }
 
     #[test]

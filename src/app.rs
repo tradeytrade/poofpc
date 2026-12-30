@@ -1,27 +1,35 @@
-//! The desktop: icons, windows and the taskbar.
+//! The desktop: icons, windows, the taskbar and the questions before something is lost.
 
 use crate::browser::Browser;
 use crate::explorer::{self, Clipboard, Explorer};
-use crate::fsops::FsError;
-use crate::shell::{Machine, Style};
-use crate::tasks::{Task, Tasks};
+use crate::job::{self, Leaving};
+use crate::notepad::Notepad;
+use crate::processes::{Kind, Process, SYSTEM_ID, new_id};
+use crate::restart::{PATIENCE, Remains, Sessions};
+use crate::session::Session;
+use crate::settings::{Program, Settings, Store};
+use crate::settings_window::SettingsWindow;
+use crate::shell::{Machine, Request};
+use crate::start_menu::{Choice, StartMenu};
+use crate::task_manager::TaskManager;
+use crate::tasks::Tasks;
 use crate::terminal::Terminal;
 use crate::text_field;
-use crate::text_view::TextView;
 use crate::theme::{self, Icon};
 use crate::vpath::VPath;
-use crate::{clock, git};
-use eframe::egui::{self, Align2, FontId, Id, Key, LayerId, Rect, RichText, Sense, Ui, pos2, vec2};
+use crate::webview::Engine;
+use crate::{clock, git, messages};
+use eframe::egui::{
+    self, Align2, FontId, Id, Key, LayerId, Rect, RichText, Sense, Ui, ViewportCommand, pos2, vec2,
+};
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const LOGO: &[u8] = include_bytes!("../assets/logo-256.png");
 const TASKBAR: f32 = 46.0;
-
-struct Viewer {
-    title: String,
-    view: TextView,
-    loading: Option<Task<Result<(String, bool), FsError>>>,
-}
 
 #[derive(Default)]
 struct CloneForm {
@@ -33,16 +41,52 @@ struct CloneForm {
 enum Content {
     Terminal(Box<Terminal>),
     Explorer(Box<Explorer>),
-    Viewer(Viewer),
+    Notepad(Box<Notepad>),
     Clone(CloneForm),
     Browser,
+    Tasks(TaskManager),
+    Settings(SettingsWindow),
     About,
+}
+
+impl Content {
+    fn program(&self) -> Program {
+        match self {
+            Content::Terminal(_) => Program::Terminal,
+            Content::Explorer(_) => Program::Files,
+            Content::Notepad(_) => Program::Notepad,
+            Content::Clone(_) => Program::Clone,
+            Content::Browser => Program::Browser,
+            Content::Tasks(_) => Program::Tasks,
+            Content::Settings(_) => Program::Settings,
+            Content::About => Program::About,
+        }
+    }
+
+    fn is_unsaved(&self) -> bool {
+        matches!(self, Content::Notepad(n) if n.is_unsaved())
+    }
+}
+
+/// What the user has to confirm, or to know.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Question {
+    Restart,
+    /// Only asked if there is unsaved text.
+    ShutDown,
+    CloseNote(Id),
+    /// Restarting did not work, and why. Nothing was lost.
+    CannotRestart(String),
 }
 
 struct Window {
     id: Id,
+    /// Its number in the task manager.
+    process: u32,
     content: Content,
     open: bool,
+    /// Unsaved text may be lost.
+    forced: bool,
     minimized: bool,
     default_rect: Rect,
     layer: Option<LayerId>,
@@ -52,12 +96,24 @@ pub struct App {
     pub machine: Machine,
     pub tasks: Tasks,
     pub browser: Browser,
+    sessions: Arc<Sessions>,
+    settings: Settings,
+    store: Store,
+    /// Brings the session that comes after a restart.
+    next: Option<Receiver<io::Result<Session>>>,
+    /// Browsers of earlier sessions that could not be closed yet, because they were still starting.
+    retiring: Vec<(Engine, Sender<Leaving>)>,
+    question: Option<Question>,
+    /// Shutting down was confirmed.
+    sure: bool,
+    start_menu: StartMenu,
     windows: Vec<Window>,
     opened: u64,
+    browser_process: u32,
     /// Grows whenever files may have changed.
     version: u64,
     clipboard: Option<Clipboard>,
-    selected_icon: Option<usize>,
+    selected_icon: Option<Program>,
     logo: egui::TextureHandle,
     was_focused: bool,
     #[cfg(feature = "dev")]
@@ -65,8 +121,19 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(ctx: &egui::Context, machine: Machine, browser: Browser) -> Self {
-        theme::apply(ctx);
+    /// Uses the current one of the `sessions`. `parent` is the real window, which tests do not have.
+    pub fn new(
+        ctx: &egui::Context,
+        sessions: Arc<Sessions>,
+        store: Store,
+        git: Option<PathBuf>,
+        parent: Option<isize>,
+    ) -> Self {
+        let settings = store.load();
+        theme::set_accent(ctx, settings.accent);
+        let (files, data) = sessions.folders();
+        let mut machine = Machine::new(files, git);
+        machine.user.clone_from(&settings.user);
         let logo = eframe::icon_data::from_png_bytes(LOGO).expect("the logo is a valid PNG");
         let size = [logo.width as usize, logo.height as usize];
         // Mipmaps keep the logo smooth when the taskbar shows it much smaller.
@@ -75,12 +142,21 @@ impl App {
             ..egui::TextureOptions::LINEAR
         };
         let logo = egui::ColorImage::from_rgba_unmultiplied(size, &logo.rgba);
-        Self {
+        let mut app = Self {
             machine,
             tasks: Tasks::new(ctx.clone()),
-            browser,
+            browser: Browser::new(parent, data),
+            sessions,
+            settings,
+            store,
+            next: None,
+            retiring: Vec::new(),
+            question: None,
+            sure: false,
+            start_menu: StartMenu::default(),
             windows: Vec::new(),
             opened: 0,
+            browser_process: new_id(),
             version: 0,
             clipboard: None,
             selected_icon: None,
@@ -88,7 +164,16 @@ impl App {
             was_focused: true,
             #[cfg(feature = "dev")]
             dev: None,
+        };
+        app.open_startup_apps(ctx);
+        app
+    }
+
+    fn open_startup_apps(&mut self, ctx: &egui::Context) {
+        for program in self.settings.startup.clone() {
+            self.launch(ctx, program);
         }
+        self.list_processes();
     }
 
     fn open(&mut self, content: Content, size: egui::Vec2) -> usize {
@@ -96,8 +181,10 @@ impl App {
         let step = (self.opened % 6) as f32 * 28.0;
         self.windows.push(Window {
             id: Id::unique(("window", self.opened)),
+            process: new_id(),
             content,
             open: true,
+            forced: false,
             minimized: false,
             default_rect: Rect::from_min_size(pos2(130.0 + step, 24.0 + step), size),
             layer: None,
@@ -126,25 +213,27 @@ impl App {
         self.open(Content::Clone(form), vec2(440.0, 190.0));
     }
 
-    fn open_viewer(&mut self, path: VPath) {
-        let title = path.name().unwrap_or_default().to_owned();
-        let loading = explorer::load_text(&self.machine, &self.tasks, path);
-        let viewer = Viewer {
-            title,
-            view: TextView::new(usize::MAX),
-            loading,
-        };
-        self.open(Content::Viewer(viewer), vec2(620.0, 440.0));
+    fn open_notepad(&mut self, file: Option<VPath>) {
+        let notepad = Notepad::new(file, &self.machine, &self.tasks);
+        self.open(Content::Notepad(Box::new(notepad)), vec2(640.0, 460.0));
+    }
+
+    /// Brings the window of an app to the front, if there is one.
+    fn raise(&mut self, ctx: &egui::Context, program: Program) -> bool {
+        let is_it = |w: &&mut Window| w.content.program() == program;
+        let found = self.windows.iter_mut().find(is_it);
+        if let Some(window) = found {
+            window.minimized = false;
+            window.raise(ctx);
+            return true;
+        }
+        false
     }
 
     /// There is only one browser window. This opens it or brings it to the front.
     pub fn open_browser(&mut self, ctx: &egui::Context) {
         self.browser.open(ctx);
-        let open = |w: &&mut Window| matches!(w.content, Content::Browser);
-        if let Some(window) = self.windows.iter_mut().find(open) {
-            window.minimized = false;
-            window.raise(ctx);
-        } else {
+        if !self.raise(ctx, Program::Browser) {
             self.open(Content::Browser, vec2(860.0, 560.0));
         }
     }
@@ -154,20 +243,186 @@ impl App {
         self.browser.go(address);
     }
 
-    fn launch(&mut self, ctx: &egui::Context, icon: Icon) {
-        match icon {
-            Icon::Terminal => {
+    fn launch(&mut self, ctx: &egui::Context, program: Program) {
+        match program {
+            Program::Terminal => {
                 self.open_terminal();
             }
-            Icon::Folder => {
+            Program::Files => {
                 self.open_explorer();
             }
-            Icon::Clone => self.open_clone_form(),
-            Icon::Browser => self.open_browser(ctx),
-            _ => {
-                self.open(Content::About, vec2(420.0, 300.0));
+            Program::Notepad => self.open_notepad(None),
+            Program::Clone => self.open_clone_form(),
+            Program::Browser => self.open_browser(ctx),
+            Program::Tasks | Program::Settings | Program::About => {
+                if self.raise(ctx, program) {
+                    return;
+                }
+                let (content, size) = match program {
+                    Program::Tasks => {
+                        let manager = TaskManager::new(&self.machine.processes, &self.tasks);
+                        (Content::Tasks(manager), vec2(640.0, 360.0))
+                    }
+                    Program::Settings => {
+                        let window = SettingsWindow::new(&self.settings);
+                        (Content::Settings(window), vec2(520.0, 520.0))
+                    }
+                    _ => (Content::About, vec2(420.0, 300.0)),
+                };
+                self.open(content, size);
             }
         }
+    }
+
+    /// What a command in the terminal asked for.
+    fn answer(&mut self, ctx: &egui::Context, request: Request) {
+        match request {
+            Request::End { id, force } => self.end(ctx, id, force),
+            Request::ShutDown => self.shut_down(ctx),
+            Request::Restart => self.ask(Question::Restart),
+            Request::Edit(file) => self.open_notepad(file),
+            Request::OpenFolder(folder) => {
+                let window = self.open_explorer();
+                if let Content::Explorer(e) = &mut self.windows[window].content {
+                    e.open(folder);
+                }
+            }
+            Request::OpenPage(address) => self.show_page(ctx, address),
+        }
+    }
+
+    /// Ends something from the list of processes. Any other number does nothing.
+    fn end(&mut self, ctx: &egui::Context, id: u32, force: bool) {
+        if id == self.browser_process {
+            self.browser.end();
+            self.windows
+                .retain(|w| !matches!(w.content, Content::Browser));
+            return;
+        }
+        for window in &mut self.windows {
+            if window.process == id {
+                if window.content.is_unsaved() && !force {
+                    window.minimized = false;
+                    window.raise(ctx);
+                    self.question = Some(Question::CloseNote(window.id));
+                } else {
+                    window.close_for_good();
+                }
+                return;
+            }
+            if let Content::Terminal(t) = &window.content
+                && t.processes().iter().any(|p| p.id == id)
+            {
+                t.cancel();
+                return;
+            }
+        }
+    }
+
+    /// Updates what the terminal and the task manager can see.
+    fn list_processes(&mut self) {
+        let mut list = vec![Process::new(SYSTEM_ID, Kind::System, "poofpc", "This app")];
+        if self.browser.is_running() {
+            let detail = "Web pages";
+            let engine = Process::new(self.browser_process, Kind::Browser, "webview", detail);
+            list.push(engine);
+        }
+        for window in &self.windows {
+            let title = window.title(&self.browser);
+            let name = window.content.program().key();
+            list.push(Process::new(window.process, Kind::App, name, &title));
+            if let Content::Terminal(t) = &window.content {
+                list.extend(t.processes());
+            }
+        }
+        *self.machine.processes.lock().unwrap() = list;
+    }
+
+    fn has_unsaved_text(&self) -> bool {
+        self.windows.iter().any(|w| w.content.is_unsaved())
+    }
+
+    /// Only the first question counts: another one must not take its place under the mouse.
+    fn ask(&mut self, question: Question) {
+        self.start_menu.close();
+        if self.question.is_none() && self.next.is_none() {
+            self.question = Some(question);
+        }
+    }
+
+    fn shut_down(&mut self, ctx: &egui::Context) {
+        if self.has_unsaved_text() {
+            self.ask(Question::ShutDown);
+        } else {
+            self.close(ctx);
+        }
+    }
+
+    fn close(&mut self, ctx: &egui::Context) {
+        self.sure = true;
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    /// Creates the next session first, so that nothing is lost if that fails.
+    fn restart(&mut self, ctx: &egui::Context) {
+        let (send, next) = channel();
+        let (sessions, ctx) = (self.sessions.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = send.send(sessions.prepare());
+            ctx.request_repaint();
+        });
+        self.next = Some(next);
+    }
+
+    /// Shows the clean desktop at once. The old session ends and is erased in the background.
+    fn start_over(&mut self, ctx: &egui::Context, next: Session) {
+        self.tasks.cancel_all();
+        let engine = self.browser.renew(next.browser());
+        let (send, browser) = channel();
+        let remains = Remains {
+            tasks: std::mem::replace(&mut self.tasks, Tasks::new(ctx.clone())),
+            processes: job::leave(),
+            browser,
+        };
+        if let Some(engine) = engine {
+            self.retiring.push((engine, send));
+            self.retire_browsers();
+        }
+        let mut machine = Machine::new(next.files().to_owned(), self.machine.git.take());
+        machine.user.clone_from(&self.settings.user);
+        self.machine = machine;
+        self.sessions.switch(next, remains, PATIENCE);
+
+        self.windows.clear();
+        self.clipboard = None;
+        self.selected_icon = None;
+        self.question = None;
+        self.version += 1;
+        self.browser_process = new_id();
+        self.open_startup_apps(ctx);
+    }
+
+    fn retire_browsers(&mut self) {
+        self.retiring.retain(|(engine, send)| {
+            engine.update();
+            let Some(processes) = engine.retire() else {
+                return true;
+            };
+            let _ = send.send(processes);
+            false
+        });
+    }
+
+    fn apply_settings(&mut self, ctx: &egui::Context, settings: Settings) {
+        if settings == self.settings {
+            return;
+        }
+        if settings.accent != self.settings.accent {
+            theme::set_accent(ctx, settings.accent);
+        }
+        self.machine.user.clone_from(&settings.user);
+        self.store.save(&settings);
+        self.settings = settings;
     }
 
     pub fn run_in_terminal(&mut self, window: usize, line: &str) {
@@ -178,8 +433,26 @@ impl App {
 
     /// Takes in the results of background work.
     fn update(&mut self, ctx: &egui::Context) {
+        self.retire_browsers();
+        let next = self.next.as_ref().and_then(|next| next.try_recv().ok());
+        if let Some(next) = next {
+            self.next = None;
+            match next {
+                Ok(session) => self.start_over(ctx, session),
+                Err(e) => {
+                    self.question = Some(Question::CannotRestart(messages::io_error(&e)));
+                }
+            }
+        }
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if closing && !self.sure && self.has_unsaved_text() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.question = Some(Question::ShutDown);
+        }
+
         let mut changed = false;
         let mut page = None;
+        let mut requests = Vec::new();
         for window in &mut self.windows {
             match &mut window.content {
                 Content::Terminal(t) => {
@@ -187,18 +460,24 @@ impl App {
                     changed |= outcome.files_changed;
                     window.open &= !outcome.exit;
                     page = page.or(outcome.page);
+                    requests.extend(outcome.requests);
                 }
                 Content::Explorer(e) => changed |= e.update().files_changed,
-                Content::Viewer(v) => v.update(),
-                Content::Clone(_) | Content::Browser | Content::About => {}
+                Content::Notepad(n) => changed |= n.update().files_changed,
+                Content::Tasks(t) => t.update(),
+                Content::Clone(_) | Content::Browser | Content::Settings(_) | Content::About => {}
             }
         }
         if let Some(address) = page {
             self.show_page(ctx, address);
         }
+        for request in requests {
+            self.answer(ctx, request);
+        }
         let outcome = self.browser.update(ctx, &self.machine, &self.tasks);
         changed |= outcome.files_changed;
         if outcome.clicked {
+            self.start_menu.close();
             let browser = |w: &&mut Window| matches!(w.content, Content::Browser);
             if let Some(window) = self.windows.iter_mut().find(browser) {
                 window.raise(ctx);
@@ -210,42 +489,44 @@ impl App {
         self.was_focused = focused;
         self.version += u64::from(changed);
 
+        for window in &mut self.windows {
+            if !window.open && !window.forced && window.content.is_unsaved() {
+                window.open = true;
+                self.question = Some(Question::CloseNote(window.id));
+            }
+        }
         self.windows.retain(|w| {
             match &w.content {
                 Content::Terminal(t) if !w.open => t.cancel(),
+                Content::Tasks(t) if !w.open => t.stop(),
                 Content::Browser if !w.open => self.browser.leave(),
                 _ => {}
             }
             w.open
         });
+        self.list_processes();
     }
 
     fn show_desktop(&mut self, ui: &mut Ui) {
         let rect = ui.max_rect();
-        theme::wallpaper(ui.painter(), rect);
+        theme::wallpaper(ui.painter(), rect, self.settings.wallpaper);
         if ui
             .interact(rect, Id::unique("desktop"), Sense::click())
             .clicked()
         {
             self.selected_icon = None;
         }
-        let icons = [
-            (Icon::Terminal, "Terminal"),
-            (Icon::Folder, "Files"),
-            (Icon::Clone, "Clone a repo"),
-            (Icon::Browser, "Browser"),
-            (Icon::About, "About"),
-        ];
         let rows = (((rect.height() - 14.0) / 98.0) as usize).max(1);
-        for (i, (icon, name)) in icons.into_iter().enumerate() {
+        for (i, program) in self.settings.desktop.clone().into_iter().enumerate() {
+            let name = program.title();
             let (column, row) = ((i / rows) as f32, (i % rows) as f32);
             let cell = Rect::from_min_size(
                 rect.min + vec2(14.0 + column * 106.0, 14.0 + row * 98.0),
                 vec2(98.0, 90.0),
             );
-            let response = ui.interact(cell, Id::unique(("icon", i)), Sense::click());
+            let response = ui.interact(cell, Id::unique(("icon", program.key())), Sense::click());
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
-            if self.selected_icon == Some(i) {
+            if self.selected_icon == Some(program) {
                 ui.painter()
                     .rect_filled(cell, 10, egui::Color32::from_white_alpha(26));
             } else if response.hovered() {
@@ -254,7 +535,7 @@ impl App {
             }
             let square =
                 Rect::from_center_size(cell.center_top() + vec2(0.0, 34.0), vec2(46.0, 46.0));
-            theme::icon(ui.painter(), square, icon);
+            theme::icon(ui.painter(), square, Icon::of(program));
             ui.painter().text(
                 cell.center_bottom() - vec2(0.0, 16.0),
                 Align2::CENTER_CENTER,
@@ -263,11 +544,11 @@ impl App {
                 theme::TEXT,
             );
             if response.clicked() {
-                self.selected_icon = Some(i);
+                self.selected_icon = Some(program);
             }
             let enter = response.has_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             if response.double_clicked() || enter {
-                self.launch(ui.ctx(), icon);
+                self.launch(ui.ctx(), program);
             }
         }
     }
@@ -278,26 +559,24 @@ impl App {
         let mut page = None;
         ui.horizontal_centered(|ui| {
             let logo = egui::Image::new(&self.logo).fit_to_exact_size(vec2(28.0, 28.0));
-            if ui
-                .add(egui::Button::image(logo).frame(false))
-                .on_hover_text("PoofPC")
-                .clicked()
-            {
-                launch = Some(Icon::About);
+            let mut start = ui.add(egui::Button::image(logo).frame(false));
+            start.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Start"));
+            if !self.start_menu.is_open() {
+                start = start.on_hover_text("Start");
             }
-            for (icon, name) in [
-                (Icon::Terminal, "Terminal"),
-                (Icon::Folder, "Files"),
-                (Icon::Clone, "Clone a repo"),
-                (Icon::Browser, "Browser"),
-            ] {
+            if start.clicked() {
+                self.start_menu.toggle();
+            }
+            for program in self.settings.taskbar.clone() {
+                let name = program.title();
                 let (rect, response) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
                 if response.hovered() {
                     ui.painter().rect_filled(rect, 7, theme::RAISED);
                 }
-                theme::icon(ui.painter(), rect.shrink(6.0), icon);
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+                theme::icon(ui.painter(), rect.shrink(6.0), Icon::of(program));
                 if response.on_hover_text(name).clicked() {
-                    launch = Some(icon);
+                    launch = Some(program);
                 }
             }
             ui.separator();
@@ -309,8 +588,8 @@ impl App {
                 });
             });
         });
-        if let Some(icon) = launch {
-            self.launch(ui.ctx(), icon);
+        if let Some(program) = launch {
+            self.launch(ui.ctx(), program);
         }
         if let Some(address) = page {
             self.show_page(ui.ctx(), address);
@@ -327,9 +606,9 @@ impl App {
             for address in terminal.servers() {
                 let name = address.split('/').nth(2).unwrap_or(address);
                 let title = RichText::new(format!("• {name}")).size(12.5);
-                ui.menu_button(title.color(theme::MINT), |ui| {
+                ui.menu_button(title.color(theme::accent()), |ui| {
                     if ui.button("Open").clicked() {
-                        page = Some(address.clone());
+                        page = Some(address.to_owned());
                         ui.close();
                     }
                     if ui.button("Stop").clicked() {
@@ -369,7 +648,7 @@ impl App {
                 .truncate()
                 .min_size(vec2(width, 30.0))
                 .fill(if on_top {
-                    theme::SELECTION
+                    theme::selection()
                 } else {
                     theme::RAISED
                 });
@@ -387,11 +666,16 @@ impl App {
         let top = ctx.top_layer_id();
         let mut open_text = None;
         let mut clone = None;
+        let mut end = None;
+        let mut settings = self.settings.clone();
+        let running = self.machine.processes.lock().unwrap().clone();
+        let free = self.question.is_none() && !self.start_menu.is_open();
         for window in self.windows.iter_mut().filter(|w| !w.minimized) {
             let title = RichText::new(window.title(&self.browser))
                 .size(13.5)
                 .strong();
-            let active = window.layer == top;
+            // A question or the start menu gets everything that is typed.
+            let active = window.layer == top && free;
             let resizable = !matches!(window.content, Content::About | Content::Clone(_));
             let shown = egui::Window::new(title)
                 .id(window.id)
@@ -416,14 +700,9 @@ impl App {
                             open_text = Some(file);
                         }
                     }
-                    Content::Viewer(v) => {
-                        if active
-                            && v.view.has_selection()
-                            && ui.input(|i| i.events.contains(&egui::Event::Copy))
-                        {
-                            ui.ctx().copy_text(v.view.selected_text());
-                        }
-                        v.view.show(ui, |_| {}, |_| {});
+                    Content::Notepad(n) => {
+                        let file = n.show(ui, window.id, active, &self.machine, &self.tasks);
+                        open_text = open_text.take().or(file);
                     }
                     Content::Clone(form) => {
                         if let Some(line) = form.show(ui, self.machine.git.is_some()) {
@@ -431,6 +710,8 @@ impl App {
                         }
                     }
                     Content::Browser => self.browser.show(ui),
+                    Content::Tasks(t) => end = end.or(t.show(ui, &running)),
+                    Content::Settings(s) => s.show(ui, &mut settings),
                     Content::About => show_about(ui, &self.logo),
                 });
             if let Some(shown) = shown {
@@ -438,8 +719,12 @@ impl App {
             }
         }
         if let Some(path) = open_text {
-            self.open_viewer(path);
+            self.open_notepad(Some(path));
         }
+        if let Some(id) = end {
+            self.end(ctx, id, false);
+        }
+        self.apply_settings(ctx, settings);
         if let Some((form, line)) = clone {
             self.windows.retain(|w| w.id != form);
             let terminal = self.open_terminal();
@@ -457,7 +742,19 @@ impl App {
 
     pub fn has_server(&self, window: usize) -> bool {
         self.terminal(window)
-            .is_some_and(|t| !t.servers().is_empty())
+            .is_some_and(|t| t.servers().next().is_some())
+    }
+
+    pub fn start(&mut self, ctx: &egui::Context, program: Program) {
+        self.launch(ctx, program);
+    }
+
+    pub fn edit(&mut self, file: VPath) {
+        self.open_notepad(Some(file));
+    }
+
+    pub fn toggle_start_menu(&mut self) {
+        self.start_menu.toggle();
     }
 
     pub fn close_all(&mut self) {
@@ -508,45 +805,28 @@ impl App {
 impl Window {
     fn title(&self, browser: &Browser) -> String {
         match &self.content {
-            Content::Terminal(_) => "Terminal".to_owned(),
+            Content::Terminal(t) => t.title().to_owned(),
             Content::Explorer(e) => {
                 let name = e.folder().name().unwrap_or("C:\\");
                 format!("Files – {name}")
             }
-            Content::Viewer(v) => v.title.clone(),
+            Content::Notepad(n) => format!("{} – Notepad", n.title()),
             Content::Clone(_) => "Clone a repository".to_owned(),
             Content::Browser => browser.title().to_owned(),
+            Content::Tasks(_) | Content::Settings(_) => self.content.program().title().to_owned(),
             Content::About => "About PoofPC".to_owned(),
         }
+    }
+
+    /// Without asking about unsaved text.
+    fn close_for_good(&mut self) {
+        self.open = false;
+        self.forced = true;
     }
 
     fn raise(&mut self, ctx: &egui::Context) {
         if let Some(layer) = self.layer {
             ctx.move_to_top(layer);
-        }
-    }
-}
-
-impl Viewer {
-    fn update(&mut self) {
-        let Some(task) = &self.loading else { return };
-        let (results, done) = task.poll();
-        if done {
-            self.loading = None;
-        }
-        for result in results {
-            match result {
-                Ok((text, longer)) => {
-                    for line in text.lines() {
-                        self.view.push(Style::Normal, line);
-                    }
-                    if longer {
-                        let note = "Only the first 1 MB is shown.";
-                        self.view.push(Style::Dim, note);
-                    }
-                }
-                Err(e) => self.view.push(Style::Error, &e.to_string()),
-            }
         }
     }
 }
@@ -619,10 +899,109 @@ impl App {
         egui::CentralPanel::no_frame().show(ui, |ui| {
             self.show_desktop(ui);
             self.show_windows(ui, ui.max_rect());
+            let corner = ui.max_rect().left_bottom() + vec2(8.0, -8.0);
+            match self.start_menu.show(ui.ctx(), corner, &self.settings.user) {
+                Some(Choice::Open(program)) => self.launch(ui.ctx(), program),
+                Some(Choice::Restart) => self.ask(Question::Restart),
+                Some(Choice::ShutDown) => self.shut_down(ui.ctx()),
+                None => {}
+            }
         });
+        self.show_question(ui.ctx());
         let browser = |w: &&Window| matches!(w.content, Content::Browser);
         let layer = self.windows.iter().find(browser).and_then(|w| w.layer);
         self.browser.arrange(ui.ctx(), layer);
+        self.list_processes();
+    }
+
+    fn show_question(&mut self, ctx: &egui::Context) {
+        let Some(question) = self.question.clone() else {
+            return;
+        };
+        let unsaved = "Some text in Notepad has not been saved.";
+        let everything = "All files, programs and browsing data of this session will be erased. \
+                          Your settings are kept.";
+        let (title, lines, button) = match &question {
+            Question::Restart => {
+                let warning = self.has_unsaved_text().then_some(unsaved);
+                let lines = std::iter::once(everything).chain(warning).collect();
+                ("Restart PoofPC?", lines, "Erase and restart")
+            }
+            Question::ShutDown => (
+                "Shut down without saving?",
+                vec![unsaved, everything],
+                "Shut down",
+            ),
+            Question::CloseNote(_) => (
+                "Close without saving?",
+                vec!["The changes in this text will be lost."],
+                "Close without saving",
+            ),
+            Question::CannotRestart(reason) => (
+                "PoofPC could not restart",
+                vec!["Nothing was erased.", reason.as_str()],
+                "",
+            ),
+        };
+        let mut answer = None;
+        let modal = egui::Modal::new(Id::unique("question")).show(ctx, |ui| {
+            ui.set_max_width(360.0);
+            ui.heading(title);
+            for line in lines {
+                ui.label(line);
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let text = RichText::new(button).color(theme::NIGHT);
+                // Enter does not confirm: it may still be down from the command that asked.
+                if !button.is_empty() && ui.add(egui::Button::new(text).fill(theme::WARM)).clicked()
+                {
+                    answer = Some(true);
+                }
+                let back = if button.is_empty() { "OK" } else { "Cancel" };
+                if ui.button(back).clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if modal.should_close() {
+            answer = answer.or(Some(false));
+        }
+        let Some(confirmed) = answer else { return };
+        self.question = None;
+        if !confirmed {
+            return;
+        }
+        match question {
+            Question::Restart => self.restart(ctx),
+            Question::ShutDown => self.close(ctx),
+            Question::CloseNote(id) => {
+                if let Some(window) = self.windows.iter_mut().find(|w| w.id == id) {
+                    window.close_for_good();
+                    ctx.request_repaint();
+                }
+            }
+            Question::CannotRestart(_) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+impl App {
+    fn run_frame(&mut self, ui: &mut Ui) {
+        self.update(ui.ctx());
+        self.draw(ui);
+    }
+
+    fn servers(&self) -> Vec<String> {
+        let list = self.machine.processes.lock().unwrap();
+        let servers = list.iter().filter(|p| p.kind == Kind::Server);
+        servers.map(|p| p.detail.clone()).collect()
+    }
+
+    fn is_working(&self) -> bool {
+        let list = self.machine.processes.lock().unwrap();
+        list.iter().any(|p| p.kind == Kind::Command)
     }
 }
 
@@ -641,763 +1020,21 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.tasks.cancel_all();
         self.browser.close();
+        for (engine, send) in self.retiring.drain(..) {
+            let _ = send.send(engine.close());
+        }
+        // A restart that had just begun: its session is still empty.
+        if let Some(Ok(Ok(session))) = self.next.take().map(|next| next.recv()) {
+            let _ = session.close();
+        }
+        self.store.finish();
     }
 }
 
-/// The whole interface, driven by simulated mouse and keyboard input without a real window.
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::shell;
-    use eframe::egui::{Event, Modifiers, PointerButton, Pos2, RawInput};
-    use std::time::Instant;
+#[path = "app_tests.rs"]
+mod tests;
 
-    struct Desk {
-        _tmp: tempfile::TempDir,
-        root: std::path::PathBuf,
-        ctx: egui::Context,
-        app: App,
-        time: f64,
-        shapes: Vec<egui::epaint::ClippedShape>,
-        /// Stands in for the Windows clipboard.
-        copied: String,
-        paste_requested: bool,
-    }
-
-    fn desk() -> Desk {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap().join("files");
-        std::fs::create_dir(&root).unwrap();
-        let machine = Machine {
-            root: root.clone(),
-            address: shell::random_address(),
-            git: git::find(),
-        };
-        let ctx = egui::Context::default();
-        let browser = Browser::new(None, tmp.path().join("browser"));
-        let app = App::new(&ctx, machine, browser);
-        let mut desk = Desk {
-            _tmp: tmp,
-            root,
-            ctx,
-            app,
-            time: 0.0,
-            shapes: Vec::new(),
-            copied: String::new(),
-            paste_requested: false,
-        };
-        desk.frame(vec![]);
-        desk
-    }
-
-    impl Desk {
-        fn frame(&mut self, mut events: Vec<Event>) {
-            let modifiers = events.iter().find_map(|e| match e {
-                Event::Key { modifiers, .. } | Event::PointerButton { modifiers, .. } => {
-                    Some(*modifiers)
-                }
-                _ => None,
-            });
-            events.insert(0, Event::ModifiersChanged(modifiers.unwrap_or_default()));
-            if std::mem::take(&mut self.paste_requested) {
-                events.push(Event::Paste(self.copied.clone()));
-            }
-            self.time += 0.05;
-            let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 700.0))),
-                time: Some(self.time),
-                focused: true,
-                events,
-                ..Default::default()
-            };
-            let app = &mut self.app;
-            let mut output = self.ctx.run_ui(input, |ui| {
-                app.update(ui.ctx());
-                app.draw(ui);
-            });
-            output.textures_delta.clear();
-            self.shapes = output.shapes;
-            self.paste_requested = output
-                .viewport_output
-                .values()
-                .any(|v| v.commands.contains(&egui::ViewportCommand::RequestPaste));
-            for command in output.platform_output.commands {
-                if let egui::OutputCommand::CopyText(text) = command {
-                    self.copied = text;
-                }
-            }
-        }
-
-        fn key(&mut self, key: Key, modifiers: Modifiers) {
-            for pressed in [true, false] {
-                self.frame(vec![Event::Key {
-                    key,
-                    physical_key: None,
-                    pressed,
-                    repeat: false,
-                    modifiers,
-                }]);
-            }
-        }
-
-        fn typed(&mut self, text: &str) {
-            self.frame(vec![Event::Text(text.to_owned())]);
-        }
-
-        fn button(&mut self, at: Pos2, button: PointerButton, pressed: bool, modifiers: Modifiers) {
-            self.frame(vec![
-                Event::PointerMoved(at),
-                Event::PointerButton {
-                    pos: at,
-                    button,
-                    pressed,
-                    modifiers,
-                },
-            ]);
-        }
-
-        fn click(&mut self, at: Pos2) {
-            self.click_with(at, PointerButton::Primary, Modifiers::NONE);
-            // Far enough apart from the next click not to count as a double click.
-            self.time += 1.0;
-        }
-
-        fn click_with(&mut self, at: Pos2, button: PointerButton, modifiers: Modifiers) {
-            self.frame(vec![Event::PointerMoved(at)]);
-            self.button(at, button, true, modifiers);
-            self.button(at, button, false, modifiers);
-        }
-
-        fn double_click(&mut self, at: Pos2) {
-            self.click_with(at, PointerButton::Primary, Modifiers::NONE);
-            self.click_with(at, PointerButton::Primary, Modifiers::NONE);
-            self.time += 1.0;
-            self.frame(vec![]);
-        }
-
-        /// Every visible text and its position. The last match is the topmost one.
-        fn texts(&self) -> Vec<(String, Pos2)> {
-            fn collect(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, Pos2)>) {
-                match shape {
-                    egui::Shape::Text(t) => {
-                        let center = t.visual_bounding_rect().center();
-                        if clip.contains(center) {
-                            out.push((t.galley.text().to_owned(), center));
-                        }
-                    }
-                    egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, clip, out)),
-                    _ => {}
-                }
-            }
-            let mut out = Vec::new();
-            for s in &self.shapes {
-                collect(&s.shape, s.clip_rect, &mut out);
-            }
-            out
-        }
-
-        fn sees(&self, text: &str) -> bool {
-            self.texts().iter().any(|(t, _)| t.contains(text))
-        }
-
-        /// Waits until background work has made `text` visible, and returns where it is.
-        fn find(&mut self, text: &str) -> Pos2 {
-            self.wait(text, |d| d.sees(text));
-            let texts = self.texts();
-            let exact = texts.iter().rev().find(|(t, _)| t == text);
-            exact
-                .or(texts.iter().rev().find(|(t, _)| t.contains(text)))
-                .unwrap()
-                .1
-        }
-
-        fn wait(&mut self, what: &str, ready: impl Fn(&Self) -> bool) {
-            let end = Instant::now() + Duration::from_secs(10);
-            while !ready(self) {
-                assert!(
-                    Instant::now() < end,
-                    "waiting for {what:?}, saw {:?}",
-                    self.texts()
-                );
-                std::thread::sleep(Duration::from_millis(2));
-                self.frame(vec![]);
-            }
-        }
-
-        fn command(&mut self, line: &str) {
-            self.typed(line);
-            self.key(Key::Enter, Modifiers::NONE);
-            self.wait("an idle terminal", |d| {
-                d.app
-                    .windows
-                    .iter()
-                    .all(|w| !matches!(&w.content, Content::Terminal(t) if t.is_busy()))
-            });
-            self.frame(vec![]);
-            self.frame(vec![]);
-        }
-
-        /// Ctrl+V or Shift+Insert, once Windows has delivered the text.
-        fn paste(&mut self, text: &str) {
-            text.clone_into(&mut self.copied);
-            self.frame(vec![Event::Paste(text.to_owned())]);
-            self.frame(vec![]);
-        }
-
-        fn choose(&mut self, at: Pos2, item: &str) {
-            self.click_with(at, PointerButton::Secondary, Modifiers::NONE);
-            self.frame(vec![]);
-            let item = self.find(item);
-            self.click(item);
-            self.frame(vec![]);
-            self.frame(vec![]);
-        }
-
-        /// Right-clicks the text field that has the focus.
-        fn choose_in_field(&mut self, item: &str) {
-            let id = self.ctx.memory(|m| m.focused()).expect("a focused field");
-            let rect = self.ctx.read_response(id).unwrap().rect;
-            self.choose(rect.left_center() + vec2(12.0, 0.0), item);
-        }
-
-        fn select_all(&mut self) {
-            self.key(Key::A, Modifiers::COMMAND);
-        }
-
-        fn terminal(&self) -> &Terminal {
-            let terminal = self.app.windows.iter().find_map(|w| match &w.content {
-                Content::Terminal(t) => Some(t),
-                _ => None,
-            });
-            terminal.unwrap()
-        }
-
-        fn explorer(&self) -> &Explorer {
-            let explorer = self.app.windows.iter().find_map(|w| match &w.content {
-                Content::Explorer(e) => Some(e),
-                _ => None,
-            });
-            explorer.unwrap()
-        }
-
-        fn output(&self) -> String {
-            let texts = self.texts().into_iter().map(|(t, _)| t);
-            texts.collect::<Vec<_>>().join("\n")
-        }
-
-        /// What every text field must do with the clipboard. `value` reads the focused field.
-        fn check_clipboard(&mut self, value: impl Fn(&Self) -> String) {
-            let long = format!("https://github.com/{}/{}", "o".repeat(39), "r".repeat(400));
-            for text in ["el ñandú, un pingüino y ¿una canción?", &long] {
-                self.select_all();
-                self.paste(text);
-                assert_eq!(value(self), text);
-            }
-            self.select_all();
-            self.paste("uno\tdos\u{1b}[31m\r\ntres\u{7}\n");
-            assert_eq!(value(self), "uno dos[31m tres ");
-
-            // At the cursor, without touching the rest.
-            self.key(Key::Home, Modifiers::NONE);
-            self.paste("¡");
-            assert_eq!(value(self), "¡uno dos[31m tres ");
-
-            // The menu keeps the selection: Copy copies it and Paste replaces it.
-            self.select_all();
-            self.paste("uno dos");
-            for _ in 0..3 {
-                self.key(Key::ArrowLeft, Modifiers::SHIFT);
-            }
-            self.choose_in_field("Copy");
-            assert_eq!(
-                (self.copied.as_str(), value(self).as_str()),
-                ("dos", "uno dos")
-            );
-            "años\n".clone_into(&mut self.copied);
-            self.choose_in_field("Paste");
-            assert_eq!(value(self), "uno años ");
-            // Without a selection the cursor stays where it was, and the field keeps the focus.
-            self.key(Key::End, Modifiers::NONE);
-            "fin".clone_into(&mut self.copied);
-            self.choose_in_field("Paste");
-            self.typed("!");
-            assert_eq!(value(self), "uno años fin!");
-
-            self.select_all();
-            self.frame(vec![Event::Copy]);
-            assert_eq!(self.copied, "uno años fin!");
-            self.frame(vec![Event::Cut]);
-            assert_eq!(value(self), "");
-        }
-
-        fn open_from_desktop(&mut self, name: &str) {
-            // The desktop is painted first, so its icons are the first match.
-            let texts = self.texts();
-            let at = texts.iter().find(|(t, _)| t == name).unwrap().1;
-            self.double_click(at);
-            self.frame(vec![]);
-        }
-    }
-
-    #[test]
-    fn typing_in_the_terminal_updates_an_open_explorer() {
-        let mut d = desk();
-        d.open_from_desktop("Files");
-        d.find("This folder is empty");
-        d.app.open_terminal();
-        d.frame(vec![]);
-        d.frame(vec![]);
-        d.command("mkdir fresh");
-        d.app.windows[1].minimized = true;
-        d.find("fresh");
-        assert!(d.root.join("fresh").is_dir());
-    }
-
-    #[test]
-    fn tab_completes_and_arrows_recall_history() {
-        let mut d = desk();
-        std::fs::create_dir(d.root.join("my docs")).unwrap();
-        d.open_from_desktop("Terminal");
-        d.typed("cd m");
-        d.key(Key::Tab, Modifiers::NONE);
-        d.find("cd \"my docs\"");
-        d.command("");
-        d.find("C:\\my docs> ");
-        d.command("echo one");
-        d.key(Key::ArrowUp, Modifiers::NONE);
-        d.key(Key::ArrowUp, Modifiers::NONE);
-        d.find("cd \"my docs\"");
-    }
-
-    #[test]
-    fn ctrl_c_cancels_a_running_command_and_copies_a_selection() {
-        let mut d = desk();
-        d.open_from_desktop("Terminal");
-        // Nothing answers at this private address, so the clone runs until it is cancelled.
-        d.typed("git clone https://10.255.255.1/a/b");
-        d.key(Key::Enter, Modifiers::NONE);
-        d.find("Cancel");
-        d.frame(vec![Event::Copy]);
-        d.find("Cancelled. The partial clone was deleted.");
-        assert_eq!(std::fs::read_dir(&d.root).unwrap().count(), 0);
-
-        d.command("echo select this");
-        let texts = d.texts();
-        let line = texts.iter().find(|(t, _)| t == "select this").unwrap().1;
-        d.button(
-            line - vec2(300.0, 0.0),
-            PointerButton::Primary,
-            true,
-            Modifiers::NONE,
-        );
-        let start = line - vec2(45.0, 0.0);
-        d.button(start, PointerButton::Primary, false, Modifiers::NONE);
-        d.button(start, PointerButton::Primary, true, Modifiers::NONE);
-        d.frame(vec![Event::PointerMoved(line + vec2(60.0, 0.0))]);
-        d.button(
-            line + vec2(200.0, 0.0),
-            PointerButton::Primary,
-            false,
-            Modifiers::NONE,
-        );
-        d.frame(vec![Event::Copy]);
-        assert!(
-            "select this".ends_with(&d.copied) && !d.copied.is_empty(),
-            "{:?}",
-            d.copied
-        );
-    }
-
-    #[test]
-    fn explorer_opens_folders_and_text_files() {
-        let mut d = desk();
-        std::fs::create_dir(d.root.join("docs")).unwrap();
-        std::fs::write(d.root.join(r"docs\note.txt"), "hello from a file").unwrap();
-        d.open_from_desktop("Files");
-        let folder = d.find("docs");
-        d.double_click(folder);
-        d.find("C:\\docs");
-        let file = d.find("note.txt");
-        d.double_click(file);
-        d.find("hello from a file");
-        d.app.windows.pop();
-        d.frame(vec![]);
-        d.key(Key::Backspace, Modifiers::NONE);
-        d.find("docs");
-    }
-
-    #[test]
-    fn explorer_deletes_only_after_confirmation() {
-        let mut d = desk();
-        std::fs::write(d.root.join("a.txt"), "x").unwrap();
-        std::fs::write(d.root.join("b.txt"), "x").unwrap();
-        d.open_from_desktop("Files");
-        let file = d.find("a.txt");
-        d.click(file);
-        d.key(Key::Delete, Modifiers::NONE);
-        d.find("There is no recycle bin");
-        d.key(Key::Escape, Modifiers::NONE);
-        assert!(d.root.join("a.txt").exists());
-        d.key(Key::Delete, Modifiers::NONE);
-        d.find("There is no recycle bin");
-        let delete = d.find("Delete");
-        d.click(delete);
-        d.find("Items: 1");
-        assert!(!d.root.join("a.txt").exists() && d.root.join("b.txt").exists());
-    }
-
-    #[test]
-    fn explorer_renames_copies_and_moves() {
-        let mut d = desk();
-        std::fs::create_dir(d.root.join("box")).unwrap();
-        std::fs::write(d.root.join("a.txt"), "x").unwrap();
-        d.open_from_desktop("Files");
-        let file = d.find("a.txt");
-        d.click(file);
-        d.key(Key::F2, Modifiers::NONE);
-        d.frame(vec![]);
-        d.key(Key::A, Modifiers::COMMAND);
-        d.typed("b.txt");
-        d.key(Key::Enter, Modifiers::NONE);
-        d.wait("the rename", |d| d.root.join("b.txt").exists());
-
-        let file = d.find("b.txt");
-        d.click(file);
-        d.frame(vec![Event::Copy]);
-        d.frame(vec![Event::Paste("x".into())]);
-        d.find("b (2).txt");
-
-        let file = d.find("b.txt");
-        d.click(file);
-        d.frame(vec![Event::Cut]);
-        let folder = d.find("box");
-        d.double_click(folder);
-        d.find("This folder is empty");
-        d.frame(vec![Event::Paste("x".into())]);
-        d.wait("the move", |d| d.root.join(r"box\b.txt").exists());
-        assert!(!d.root.join("b.txt").exists() && d.root.join("b (2).txt").exists());
-    }
-
-    #[test]
-    fn a_context_menu_creates_folders() {
-        let mut d = desk();
-        d.open_from_desktop("Files");
-        let empty = d.find("This folder is empty");
-        d.click_with(
-            empty + vec2(0.0, 60.0),
-            PointerButton::Secondary,
-            Modifiers::NONE,
-        );
-        d.frame(vec![]);
-        let item = d.find("New folder");
-        d.click(item);
-        d.wait("the folder", |d| d.root.join("New folder").is_dir());
-    }
-
-    #[test]
-    fn the_clone_form_only_accepts_public_https_addresses() {
-        let mut d = desk();
-        d.open_from_desktop("Clone a repo");
-        d.frame(vec![]);
-        d.typed("git@github.com:me/repo");
-        d.key(Key::Enter, Modifiers::NONE);
-        d.find("Only public https://");
-        assert_eq!(d.app.windows.len(), 1);
-        assert!(matches!(d.app.windows[0].content, Content::Clone(_)));
-    }
-
-    #[test]
-    fn windows_minimise_from_the_taskbar_and_exit_closes_the_terminal() {
-        let mut d = desk();
-        d.open_from_desktop("Terminal");
-        d.find("PoofPC terminal.");
-        let button = d
-            .texts()
-            .iter()
-            .rfind(|(t, p)| t == "Terminal" && p.y > 650.0)
-            .unwrap()
-            .1;
-        d.click(button);
-        d.frame(vec![]);
-        assert!(!d.sees("PoofPC terminal."));
-        d.click(button);
-        d.find("PoofPC terminal.");
-        d.frame(vec![]);
-        d.typed("exit");
-        d.key(Key::Enter, Modifiers::NONE);
-        d.wait("the window to close", |d| d.app.windows.is_empty());
-    }
-
-    /// Simulated input cannot notice this: without egui's `clipboard` feature every test below
-    /// passes, but the real app only has a private clipboard that no other program can see.
-    #[test]
-    fn the_app_is_built_with_the_windows_clipboard() {
-        let lock = include_str!("../Cargo.lock");
-        assert!(lock.contains("name = \"clipboard-win\""));
-    }
-
-    #[test]
-    fn pasting_and_copying_work_in_the_terminal() {
-        let mut d = desk();
-        d.open_from_desktop("Terminal");
-        d.check_clipboard(|d| d.terminal().input().to_owned());
-        "ñ".clone_into(&mut d.copied);
-        d.key(Key::V, Modifiers::COMMAND | Modifiers::SHIFT);
-        d.frame(vec![]);
-        assert_eq!(d.terminal().input(), "ñ");
-    }
-
-    #[test]
-    fn pasting_and_copying_work_in_the_address_bar() {
-        let mut d = desk();
-        d.open_from_desktop("Files");
-        let address = d.find("C:\\");
-        d.click(address);
-        d.check_clipboard(|d| d.explorer().address().to_owned());
-    }
-
-    #[test]
-    fn pasting_and_copying_work_while_renaming() {
-        let mut d = desk();
-        std::fs::write(d.root.join("a.txt"), "x").unwrap();
-        d.open_from_desktop("Files");
-        let file = d.find("a.txt");
-        d.click(file);
-        d.key(Key::F2, Modifiers::NONE);
-        d.frame(vec![]);
-        d.check_clipboard(|d| d.explorer().new_name().to_owned());
-        d.paste("ñandú.txt");
-        d.key(Key::Enter, Modifiers::NONE);
-        d.wait("the rename", |d| d.root.join("ñandú.txt").exists());
-    }
-
-    #[test]
-    fn a_new_folder_asks_for_its_name_and_a_pasted_one_replaces_the_suggestion() {
-        let mut d = desk();
-        d.open_from_desktop("Files");
-        d.find("This folder is empty");
-        let button = d.find("New folder");
-        d.click(button);
-        d.wait("the name field", |d| {
-            d.ctx.memory(|m| m.focused().is_some())
-        });
-        assert_eq!(d.explorer().new_name(), "New folder");
-        d.paste("Canción");
-        assert_eq!(d.explorer().new_name(), "Canción");
-        d.check_clipboard(|d| d.explorer().new_name().to_owned());
-        d.paste("Año nuevo");
-        d.key(Key::Enter, Modifiers::NONE);
-        d.wait("the name", |d| d.root.join("Año nuevo").is_dir());
-        assert!(!d.root.join("New folder").exists());
-    }
-
-    #[test]
-    fn pasting_and_copying_work_in_the_clone_form() {
-        let mut d = desk();
-        d.open_from_desktop("Clone a repo");
-        d.frame(vec![]);
-        d.check_clipboard(|d| match &d.app.windows[0].content {
-            Content::Clone(form) => form.url.clone(),
-            _ => panic!("the form closed"),
-        });
-    }
-
-    #[test]
-    fn a_pasted_command_waits_for_enter() {
-        let mut d = desk();
-        d.open_from_desktop("Terminal");
-        d.paste("mkdir uno\r\nmkdir dos\n");
-        for _ in 0..5 {
-            d.frame(vec![]);
-        }
-        assert_eq!(d.terminal().input(), "mkdir uno mkdir dos ");
-        assert!(!d.terminal().is_busy());
-        assert_eq!(std::fs::read_dir(&d.root).unwrap().count(), 0);
-        d.key(Key::Enter, Modifiers::NONE);
-        d.wait("the folders", |d| d.root.join("dos").is_dir());
-    }
-
-    #[test]
-    fn the_terminal_output_can_be_copied_and_pasting_there_goes_to_the_input() {
-        let mut d = desk();
-        d.open_from_desktop("Terminal");
-        let output = d.find("PoofPC terminal. Type help to see the commands.");
-        d.typed("echo ");
-        d.click(output);
-        d.paste("ñu");
-        assert_eq!(d.terminal().input(), "echo ñu");
-        " y más".clone_into(&mut d.copied);
-        d.choose(output, "Paste");
-        assert_eq!(d.terminal().input(), "echo ñu y más");
-        // The empty space below the text belongs to the terminal too.
-        "!".clone_into(&mut d.copied);
-        d.choose(output + vec2(0.0, 250.0), "Paste");
-        assert_eq!(d.terminal().input(), "echo ñu y más!");
-        d.key(Key::Backspace, Modifiers::NONE);
-        d.choose(output, "Select all");
-        d.choose(output, "Copy");
-        assert!(d.copied.starts_with("PoofPC terminal."), "{:?}", d.copied);
-
-        // Only the latest of the two possible selections counts.
-        d.select_all();
-        d.frame(vec![]);
-        d.frame(vec![Event::Copy]);
-        assert_eq!(d.copied, "echo ñu y más");
-        assert_eq!(
-            d.terminal().input(),
-            "echo ñu y más",
-            "nothing was cancelled"
-        );
-    }
-
-    #[test]
-    fn ctrl_c_cancels_only_when_nothing_is_selected() {
-        let mut d = desk();
-        d.open_from_desktop("Terminal");
-        d.typed("git clone https://10.255.255.1/a/b");
-        d.key(Key::Enter, Modifiers::NONE);
-        d.find("Cancel");
-        let output = d.find("PoofPC terminal. Type help to see the commands.");
-        d.choose(output, "Select all");
-        d.frame(vec![Event::Copy]);
-        d.frame(vec![]);
-        assert!(d.copied.contains("git clone https://10.255.255.1/a/b"));
-        assert!(d.terminal().is_busy() && !d.output().contains("Cancelled"));
-        d.click(output);
-        d.frame(vec![Event::Copy]);
-        d.find("Cancelled. The partial clone was deleted.");
-    }
-
-    #[test]
-    fn explorer_shortcuts_follow_the_focus() {
-        let mut d = desk();
-        std::fs::write(d.root.join("a.txt"), "x").unwrap();
-        d.open_from_desktop("Files");
-        let file = d.find("a.txt");
-        d.click(file);
-        d.frame(vec![Event::Copy]);
-        assert!(d.app.clipboard.as_ref().is_some_and(|c| !c.cut));
-
-        // In the address bar the same shortcuts only touch text.
-        let address = d.find("C:\\");
-        d.click(address);
-        d.select_all();
-        d.frame(vec![Event::Copy]);
-        assert_eq!(d.copied, "C:\\");
-        d.frame(vec![Event::Cut]);
-        assert_eq!(d.explorer().address(), "");
-        d.paste("C:\\música");
-        assert_eq!(d.explorer().address(), "C:\\música");
-        assert!(d.app.clipboard.as_ref().is_some_and(|c| !c.cut));
-        std::thread::sleep(Duration::from_millis(50));
-        d.frame(vec![]);
-        assert_eq!(std::fs::read_dir(&d.root).unwrap().count(), 1);
-
-        // Back in the list they act on files again.
-        d.click(file);
-        d.paste("C:\\a.txt");
-        d.find("a (2).txt");
-        d.click(file);
-        d.frame(vec![Event::Cut]);
-        assert!(d.app.clipboard.as_ref().is_some_and(|c| c.cut));
-    }
-
-    #[test]
-    fn enter_in_the_address_bar_does_not_open_the_selected_folder() {
-        let mut d = desk();
-        std::fs::create_dir(d.root.join("música")).unwrap();
-        std::fs::create_dir(d.root.join("other")).unwrap();
-        d.open_from_desktop("Files");
-        let other = d.find("other");
-        d.click(other);
-        let address = d.find("C:\\");
-        d.click(address);
-        d.select_all();
-        d.paste("C:\\música\r\n");
-        d.key(Key::Enter, Modifiers::NONE);
-        assert_eq!(d.explorer().folder().to_string(), "C:\\música");
-    }
-
-    #[test]
-    fn copying_nothing_in_the_viewer_keeps_the_clipboard() {
-        let mut d = desk();
-        std::fs::write(d.root.join("a.txt"), "hola").unwrap();
-        d.open_from_desktop("Files");
-        let file = d.find("a.txt");
-        d.double_click(file);
-        let text = d.find("hola");
-        "keep me".clone_into(&mut d.copied);
-        d.frame(vec![Event::Copy]);
-        assert_eq!(d.copied, "keep me");
-        d.choose(text, "Select all");
-        d.frame(vec![Event::Copy]);
-        assert_eq!(d.copied, "hola");
-    }
-
-    fn browser_windows(d: &Desk) -> usize {
-        let is_browser = |w: &&Window| matches!(w.content, Content::Browser);
-        d.app.windows.iter().filter(is_browser).count()
-    }
-
-    #[test]
-    fn there_is_one_browser_window_and_it_says_how_long_data_is_kept() {
-        let mut d = desk();
-        let icon = d.find("Browser");
-        d.double_click(icon);
-        assert!(d.sees("Cookies and history are kept until you close PoofPC."));
-        assert!(d.sees("It is not anonymous: websites still see your IP address."));
-        assert!(d.sees("Clear browsing data"));
-        d.app.open_terminal();
-        d.frame(vec![]);
-        d.double_click(icon);
-        assert_eq!(browser_windows(&d), 1);
-    }
-
-    /// Needs Node and pnpm, like the feature.
-    #[test]
-    fn a_server_opens_once_and_can_be_opened_and_stopped_from_the_taskbar() {
-        let mut d = desk();
-        let project = d.root.join("web");
-        std::fs::create_dir(&project).unwrap();
-        let package = r#"{"name": "web", "scripts": {"dev": "node server.js"}}"#;
-        std::fs::write(project.join("package.json"), package).unwrap();
-        let server = "const s = require('http').createServer().listen(0, '127.0.0.1', () =>
-            console.log(`http://localhost:${s.address().port}/`));";
-        std::fs::write(project.join("server.js"), server).unwrap();
-        d.app.open_terminal();
-        d.frame(vec![]);
-        d.command("cd web");
-        assert_eq!(browser_windows(&d), 0);
-
-        d.typed("pnpm dev");
-        d.key(Key::Enter, Modifiers::NONE);
-        let button = d.find("• localhost:");
-        d.wait("the browser", |d| browser_windows(d) == 1);
-        d.find("Starting…");
-
-        // Closing the browser keeps the server, and Open brings the page back.
-        d.app
-            .windows
-            .retain(|w| !matches!(w.content, Content::Browser));
-        d.app.browser.leave();
-        for _ in 0..5 {
-            std::thread::sleep(Duration::from_millis(50));
-            d.frame(vec![]);
-        }
-        assert_eq!(browser_windows(&d), 0, "it opens by itself only once");
-        d.click(button);
-        d.frame(vec![]);
-        let open = d.find("Open");
-        d.click(open);
-        d.frame(vec![]);
-        assert_eq!(browser_windows(&d), 1);
-        d.find("Starting…");
-
-        d.click(button);
-        d.frame(vec![]);
-        let stop = d.find("Stop");
-        d.click(stop);
-        d.wait("the end of the server", |d| !d.sees("• localhost:"));
-        assert!(!d.terminal().is_busy());
-    }
-}
+#[cfg(test)]
+#[path = "restart_tests.rs"]
+mod restart_tests;

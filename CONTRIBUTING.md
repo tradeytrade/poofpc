@@ -24,12 +24,14 @@ cargo test network -- --ignored
 ## Ground rules
 
 - Prefer the simplest solution, with few dependencies. No admin rights and no telemetry.
-- Changes to deletion, path checks or the Git and pnpm allowlists need tests that fail without the change. Tests only touch
+- Changes to deletion, path checks, unpacking, settings or the Git and pnpm allowlists need tests that fail without the change. Tests only touch
   folders they created themselves.
 - Every path a user can influence goes through `src/vpath.rs`, right before it is used. There is no second resolver.
 - Sessions are only deleted by `src/session.rs`, after all its checks. Its lock check is never skipped.
 - Commands are written in Rust. Never call `cmd.exe` or PowerShell. Git only runs through `src/git.rs`, and Node and
   pnpm through `src/pnpm.rs`.
+- No command may show data of the real PC. Made-up values are labelled as simulated.
+- Settings are the only thing kept after closing, and they never contain anything from a session.
 - Never claim or imply that PoofPC is a sandbox. Only a `pnpm` command typed by the user may run files from a session.
 - Every process belongs to a Job Object, so that nothing outlives the app.
 - Keep file, Git and deletion work off the UI thread.

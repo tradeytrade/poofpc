@@ -13,9 +13,10 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Windows 11 and CI have WebView2, so there these tests must run.
-fn has_runtime() -> bool {
+pub fn has_runtime() -> bool {
     let found = runtime().is_some();
     assert!(
         found || std::env::var_os("CI").is_none(),
@@ -24,7 +25,7 @@ fn has_runtime() -> bool {
     found
 }
 
-fn hidden_window() -> isize {
+pub fn hidden_window() -> isize {
     use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_OVERLAPPEDWINDOW};
     let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
     let null = std::ptr::null_mut;
@@ -63,11 +64,7 @@ fn helper_browser() {
             send.send(line).unwrap();
         }
     });
-    let machine = Machine {
-        root: session.files().to_owned(),
-        address: shell::random_address(),
-        git: None,
-    };
+    let machine = Machine::new(session.files().to_owned(), None);
     let ctx = Context::default();
     let tasks = Tasks::new(ctx.clone());
     let mut browser = Browser::new(Some(hidden_window()), session.browser());
@@ -155,11 +152,14 @@ fn helper_browser() {
                 processes.extend(family_ids().into_iter().map(watch));
                 let outside = job::tests::ending_ids();
                 assert!(!outside.is_empty() || when != "while starting" || escapes == 0);
-                processes.extend(outside.into_iter().map(watch));
+                processes.extend(outside.iter().copied().map(watch));
                 let start = Instant::now();
                 let patience = Duration::from_secs(10);
+                let report =
+                    explain_slow_closing(Path::new(&root).with_file_name("probe"), outside.clone());
                 let gone = job::end_family(patience);
                 let forced = start.elapsed() >= patience;
+                report();
                 processes.retain(|p| !ends_within(p, Duration::ZERO));
                 println!("GONE {gone}, forced {forced}, running {}", processes.len());
                 println!("DELETED {:?}", session.close());
@@ -167,6 +167,44 @@ fn helper_browser() {
             }
             _ => panic!("unknown order {order}"),
         }
+    }
+}
+
+/// Tells on the error output how closing went, and why if it was slow: what still ran and whether it was
+/// working, and how long the disk and a short sleep took at worst. Checks nothing.
+fn explain_slow_closing(probe: PathBuf, outside: Vec<u32>) -> impl FnOnce() {
+    let start = Instant::now();
+    let (stop, stopped) = channel::<()>();
+    let watcher = std::thread::spawn(move || {
+        let mut slowest = [Duration::ZERO; 2];
+        let mut left = Vec::new();
+        let pause = Duration::from_millis(400);
+        let ended = |r| r != Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+        loop {
+            let before = Instant::now();
+            if ended(stopped.recv_timeout(pause)) {
+                break;
+            }
+            slowest[0] = slowest[0].max(before.elapsed().saturating_sub(pause));
+            let before = Instant::now();
+            let written = fs::File::create(&probe).and_then(|mut f| {
+                f.write_all(&[1; 4096])?;
+                f.sync_all()
+            });
+            slowest[1] = slowest[1].max(before.elapsed());
+            let _ = written.and_then(|()| fs::remove_file(&probe));
+            let seconds = start.elapsed().as_secs();
+            if seconds % 3 == 2 && left.last().is_none_or(|(s, _)| *s != seconds) {
+                left.push((seconds, job::tests::running(&outside)));
+            }
+        }
+        (slowest, left)
+    });
+    move || {
+        let took = start.elapsed();
+        drop(stop);
+        let ([sleep, disk], left) = watcher.join().unwrap();
+        eprintln!("closing took {took:?}, slowest sleep {sleep:?}, disk {disk:?}, {left:?}");
     }
 }
 
@@ -286,8 +324,27 @@ impl Drop for Helper {
     }
 }
 
-fn root() -> (tempfile::TempDir, PathBuf) {
-    let tmp = tempfile::tempdir().unwrap();
+/// Tests with a browser take turns. Each one starts several processes that write a lot to the disk when
+/// they start and end, and on a slow disk that many at once do not end in the time they get.
+pub fn take_turn() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The folder of one test, which also holds its turn.
+struct Folder(
+    tempfile::TempDir,
+    #[expect(dead_code)] MutexGuard<'static, ()>,
+);
+
+impl Folder {
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+fn root() -> (Folder, PathBuf) {
+    let tmp = Folder(tempfile::tempdir().unwrap(), take_turn());
     let root = fs::canonicalize(tmp.path())
         .unwrap()
         .join("PoofPC")

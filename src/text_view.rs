@@ -2,7 +2,7 @@
 
 use crate::shell::Style;
 use crate::theme;
-use eframe::egui::{self, Align2, CursorIcon, FontId, Rect, Sense, Ui, pos2, vec2};
+use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Rect, Sense, Ui, pos2, vec2};
 use std::collections::VecDeque;
 
 /// A place in the text. `line` counts from the first line ever added, so it survives trimming.
@@ -29,7 +29,16 @@ pub struct TextView {
     columns: usize,
     selection: Option<(Place, Place)>,
     pub scroll_to_end: bool,
+    /// The rows that fit in the window.
+    pub visible_rows: usize,
+    /// The color of normal text, if it is not the usual one.
+    pub color: Option<Color32>,
+    /// The size of all lines together.
+    bytes: usize,
 }
+
+/// Very long lines count as well, so that a program cannot fill the memory.
+const MAX_BYTES: usize = 32 << 20;
 
 impl TextView {
     pub fn new(max_lines: usize) -> Self {
@@ -40,12 +49,17 @@ impl TextView {
             columns: 80,
             selection: None,
             scroll_to_end: false,
+            visible_rows: 24,
+            color: None,
+            bytes: 0,
         }
     }
 
     pub fn clear(&mut self) {
         *self = Self {
             columns: self.columns,
+            visible_rows: self.visible_rows,
+            color: self.color,
             ..Self::new(self.max_lines)
         };
     }
@@ -57,14 +71,16 @@ impl TextView {
             .filter(|c| !c.is_control())
             .collect();
         let top = self.lines.back().map_or(0, |l| l.top + self.rows(l.chars));
+        self.bytes += text.len();
         self.lines.push_back(Line {
             style,
             chars: text.chars().count(),
             text,
             top,
         });
-        if self.lines.len() > self.max_lines {
-            self.lines.pop_front();
+        while self.lines.len() > self.max_lines || self.bytes > MAX_BYTES && self.lines.len() > 1 {
+            let dropped = self.lines.pop_front();
+            self.bytes -= dropped.map_or(0, |l| l.text.len());
             self.dropped += 1;
         }
     }
@@ -173,6 +189,7 @@ impl TextView {
         let scroll_bar = ui.spacing().scroll.allocated_width() + 4.0;
         let columns = ((ui.available_width() - scroll_bar) / char_width) as usize;
         self.set_columns(columns.max(10));
+        self.visible_rows = (ui.available_height() / row_height) as usize;
         let text_height = self.total_rows() as f32 * row_height;
 
         egui::ScrollArea::vertical()
@@ -266,15 +283,15 @@ impl TextView {
                             let bottom = at.y + row_height;
                             let area =
                                 Rect::from_min_max(pos2(x(start), at.y), pos2(x(end), bottom));
-                            ui.painter().rect_filled(area, 0, theme::SELECTION);
+                            ui.painter().rect_filled(area, 0, theme::selection());
                         }
                     }
                     let text = self.row_text(index, sub_row);
                     let color = match line.style {
-                        Style::Normal => theme::TEXT,
+                        Style::Normal => self.color.unwrap_or(theme::TEXT),
                         Style::Dim => theme::DIM,
                         Style::Error => theme::WARM,
-                        Style::Input => theme::MINT,
+                        Style::Input => theme::accent(),
                     };
                     ui.painter().text(
                         at + vec2(0.0, 1.0),
@@ -324,6 +341,13 @@ mod tests {
         let v = view(&["one one", "two", "three", "four"], 4, 2);
         assert_eq!(v.lines.len(), 2);
         assert_eq!(rows(&v), ["thre", "e", "four"]);
+    }
+
+    #[test]
+    fn huge_lines_do_not_fill_the_memory() {
+        let line = "x".repeat(MAX_BYTES / 4);
+        let v = view(&[line.as_str(); 9], 80, 100);
+        assert_eq!((v.lines.len(), v.bytes), (4, MAX_BYTES));
     }
 
     #[test]

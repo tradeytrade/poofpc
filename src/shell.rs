@@ -1,17 +1,26 @@
 //! The terminal's commands. Everything is implemented here; no system shell is ever started.
 
-use crate::command_line::{self, CommandLine};
-use crate::fsops::{self, Delete, Entry, FsError, SortBy};
+mod apps;
+mod files;
+mod network;
+mod system;
+mod text;
+
+use crate::command_line::{self, CommandLine, Pipeline};
+use crate::fsops::{self, Entry, FsError, SortBy};
 use crate::git;
+use crate::help;
 use crate::job::Job;
-use crate::messages::io_error;
-use crate::pnpm;
+use crate::processes::Processes;
 use crate::vpath::VPath;
-use crate::{clock, vpath};
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::SyncSender;
+use std::time::Instant;
 
-const TEXT_LIMIT: u64 = 1 << 20;
+/// The largest text that commands work with, from a file or from a pipe.
+const TEXT_LIMIT: u64 = 16 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
@@ -21,7 +30,7 @@ pub enum Style {
     Input,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Event {
     Line(Style, String),
     Clear,
@@ -30,6 +39,33 @@ pub enum Event {
     /// A script of the user has a page ready at this address.
     Server(String),
     Exit,
+    /// Changes a variable, or removes it.
+    Variable(String, Option<String>),
+    ForgetHistory,
+    Title(Option<String>),
+    /// Background and text, as numbers of `color`.
+    Colors(Option<(u8, u8)>),
+    /// `more` waits for a key. This many lines are left.
+    More(usize, SyncSender<More>),
+    Ask(Request),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum More {
+    Page,
+    Line,
+    Quit,
+}
+
+/// What only the app can do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    End { id: u32, force: bool },
+    ShutDown,
+    Restart,
+    Edit(Option<VPath>),
+    OpenFolder(VPath),
+    OpenPage(String),
 }
 
 /// What a command needs to know about the computer it runs on.
@@ -38,51 +74,92 @@ pub struct Machine {
     pub root: PathBuf,
     pub address: Ipv4Addr,
     pub git: Option<PathBuf>,
+    /// The name chosen in Settings. It has nothing to do with the Windows account.
+    pub user: String,
+    pub started: Instant,
+    pub processes: Processes,
+}
+
+impl Machine {
+    pub fn new(root: PathBuf, git: Option<PathBuf>) -> Self {
+        Self {
+            root,
+            address: random_address(),
+            git,
+            user: crate::settings::DEFAULT_USER.to_owned(),
+            started: Instant::now(),
+            processes: Processes::default(),
+        }
+    }
 }
 
 /// A private address with no relation to the real network.
-pub fn random_address() -> Ipv4Addr {
+fn random_address() -> Ipv4Addr {
     let [a, b, ..] = *uuid::Uuid::new_v4().as_bytes();
     Ipv4Addr::new(192, 168, a, b.clamp(2, 254))
 }
 
-const COMMANDS: &[(&str, &str)] = &[
-    ("help", "Show this list"),
-    ("dir", "List a folder (also: ls)"),
-    ("cd", "Change folder"),
-    ("mkdir", "Create a folder"),
-    ("rmdir", "Delete a folder; /s includes its contents"),
-    ("type", "Show a text file (also: cat)"),
-    ("echo", "Print text; > writes and >> appends to a file"),
-    ("copy", "Copy a file or folder"),
-    ("move", "Move a file or folder"),
-    ("ren", "Rename a file or folder"),
-    ("del", "Delete files"),
-    ("cls", "Clear the screen"),
-    ("tree", "Show folders as a tree"),
-    ("ipconfig", "Show the simulated network address"),
-    ("git", "clone, status, log, diff, branch, checkout, pull"),
-    ("pnpm", "install, start, dev, build, test, run <script>"),
-    ("exit", "Close this terminal"),
-];
-
-pub struct Shell<'a> {
-    pub machine: &'a Machine,
-    pub job: &'a Job,
-    pub cwd: VPath,
-    pub emit: &'a mut dyn FnMut(Event),
+/// What a terminal remembers between commands.
+#[derive(Clone, Default)]
+pub struct Env {
+    pub history: Vec<String>,
+    pub variables: BTreeMap<String, String>,
+    /// The lines that fit in the window, for `more`. None if there is no window.
+    pub rows: Option<usize>,
 }
 
+pub struct Shell<'a> {
+    machine: &'a Machine,
+    job: &'a Job,
+    cwd: VPath,
+    env: Env,
+    emit: &'a mut dyn FnMut(Event),
+    /// What the previous command of the pipe has written.
+    input: Option<Vec<String>>,
+    /// Collects the output for a pipe or a file.
+    output: Option<Output>,
+}
+
+#[derive(Default)]
+struct Output {
+    lines: Vec<String>,
+    bytes: u64,
+    /// The output did not fit.
+    full: bool,
+}
+
+/// The message of a problem. An empty one means that the command has already said everything, but
+/// that what follows `&&` must not run.
 type Outcome = Result<(), String>;
 
-impl Shell<'_> {
+impl<'a> Shell<'a> {
+    pub fn new(
+        machine: &'a Machine,
+        job: &'a Job,
+        cwd: VPath,
+        env: Env,
+        emit: &'a mut dyn FnMut(Event),
+    ) -> Self {
+        Self {
+            machine,
+            job,
+            cwd,
+            env,
+            emit,
+            input: None,
+            output: None,
+        }
+    }
+
     pub fn run(&mut self, line: &str) {
         let result = match command_line::parse(line) {
-            Ok(None) => Ok(()),
-            Ok(Some(command)) => self.dispatch(command),
+            Ok(pipelines) => pipelines.into_iter().try_for_each(|p| self.pipeline(p)),
             Err(e) => Err(e.to_string()),
         };
-        if let Err(message) = result {
+        self.output = None;
+        if let Err(message) = result.as_ref()
+            && !message.is_empty()
+        {
             self.line(Style::Error, message);
         }
         // The current folder may be gone, for example after `rmdir`.
@@ -95,78 +172,118 @@ impl Shell<'_> {
         }
     }
 
-    fn dispatch(&mut self, command: CommandLine) -> Outcome {
-        let CommandLine {
-            name,
-            args,
-            text,
-            redirect,
-        } = command;
-        if redirect.is_some() && name != "echo" {
-            return Err("Only echo can write to a file with >.".to_owned());
+    fn pipeline(&mut self, pipeline: Pipeline) -> Outcome {
+        self.stop_if_cancelled()?;
+        let Pipeline { commands, redirect } = pipeline;
+        let target = match &redirect {
+            Some(r) => Some((self.path(&self.expanded(&r.target))?, r.append)),
+            None => None,
+        };
+        let count = commands.len();
+        self.input = None;
+        for (i, command) in commands.into_iter().enumerate() {
+            let last = i + 1 == count;
+            if (!last || target.is_some()) && !is_text_command(&command.name) {
+                return Err(format!(
+                    "{} does not work with | or >. Only PoofPC's own text commands do.",
+                    command.name
+                ));
+            }
+            if i > 0 && !reads_input(&command.name) {
+                return Err(format!("{} does not read from a pipe.", command.name));
+            }
+            self.output = (!last || target.is_some()).then(Output::default);
+            let result = self.dispatch(command);
+            let output = self.output.take();
+            // A search that finds nothing is a fine reason to write an empty file.
+            if result.as_ref().is_err_and(|e| !e.is_empty()) || last && target.is_none() {
+                return result;
+            }
+            let output = output.unwrap_or_default();
+            if output.full {
+                return Err("That is too much for a pipe or file. The limit is 16 MB.".to_owned());
+            }
+            if last && let Some((path, append)) = &target {
+                let mut text = output.lines.join("\r\n");
+                if !output.lines.is_empty() {
+                    text += "\r\n";
+                }
+                self.done(fsops::write(self.root(), path, &text, *append))?;
+                return result;
+            }
+            self.input = Some(output.lines);
         }
-        match name.as_str() {
-            "help" => self.help(),
-            "dir" | "ls" => self.dir(&args),
-            "cd" => self.cd(&args),
-            "mkdir" | "md" => self.each(&args, |s, p| fsops::create_folder(s.root(), p)),
-            "rmdir" | "rd" => {
-                let (flags, paths) = split_flags(&args, &["/s", "/q"]);
-                let what = if flags.contains(&"/s") {
-                    Delete::Any
-                } else {
-                    Delete::EmptyFolder
-                };
-                self.each(&paths, |s, p| {
-                    // `/s` is for folders; files are deleted with `del`.
-                    if what == Delete::Any && fsops::is_file(s.root(), p) {
-                        return Err(FsError::NotFolder);
-                    }
-                    fsops::delete(s.root(), p, what)
-                })
-            }
-            "del" | "erase" | "rm" => {
-                self.each(&args, |s, p| fsops::delete(s.root(), p, Delete::File))
-            }
-            "type" | "cat" => self.show_text(&args),
-            "echo" => match redirect {
-                None => {
-                    self.line(Style::Normal, text);
-                    Ok(())
-                }
-                Some(r) => {
-                    let path = self.path(&r.target)?;
-                    self.done(fsops::write(self.root(), &path, &(text + "\r\n"), r.append))
-                }
-            },
-            "copy" | "cp" => self.transfer(&args, |s, from, to| {
-                fsops::copy(s.root(), from, to, &s.job.cancelled)
-            }),
-            "move" | "mv" => self.transfer(&args, |s, from, to| fsops::rename(s.root(), from, to)),
-            "ren" | "rename" => {
-                let [from, name] = args.as_slice() else {
-                    return Err("Usage: ren <old> <new>".to_owned());
-                };
-                let from = self.path(from)?;
-                let folder = from.parent().unwrap_or_default();
-                let to = folder.child(name).map_err(|e| e.to_string())?;
-                self.done(fsops::rename(self.root(), &from, &to))
-            }
-            "cls" | "clear" => {
-                (self.emit)(Event::Clear);
+        Ok(())
+    }
+
+    fn dispatch(&mut self, command: CommandLine) -> Outcome {
+        let CommandLine { name, args, text } = command;
+        let Some(info) = help::find(&name) else {
+            let known = help::closest(&name);
+            let tip = known.map_or("Type help to see the list.".to_owned(), |known| {
+                format!("Did you mean {known}?")
+            });
+            return Err(format!("{name}: unknown command. {tip}"));
+        };
+        if args.first().is_some_and(|a| a == "/?") {
+            return self.explain(info);
+        }
+        let args: Vec<String> = args.iter().map(|a| self.expanded(a)).collect();
+        let args = args.as_slice();
+        match info.names[0] {
+            "help" => self.help(args),
+            "dir" => self.dir(args),
+            "cd" => self.cd(args),
+            "mkdir" => self.make_folders(args),
+            "rmdir" => self.remove_folders(args),
+            "del" => self.delete_files(args),
+            "copy" => self.copy(args),
+            "move" => self.rename_into(args),
+            "ren" => self.rename(args),
+            "touch" => self.touch(args),
+            "tree" => self.tree(args),
+            "where" => self.find_files(args),
+            "attrib" => self.attributes(args),
+            "hash" => self.hash(args),
+            "zip" => self.zip(args),
+            "unzip" => self.unzip(args),
+            "type" => self.show_text(args),
+            "echo" => {
+                let text = self.expanded(&text);
+                self.print(text);
                 Ok(())
             }
-            "tree" => self.tree(&args),
+            "more" => self.more(args),
+            "head" => self.part_of_text(args, true),
+            "tail" => self.part_of_text(args, false),
+            "find" => self.find_text(args),
+            "findstr" => self.find_pattern(args),
+            "sort" => self.sort(args),
+            "wc" => self.count(args),
+            "fc" => self.compare(args),
+            "cls" => self.tell(Event::Clear),
+            "exit" => self.tell(Event::Exit),
+            "ver" | "hostname" | "whoami" | "systeminfo" | "uptime" | "date" | "time" => {
+                self.about(info.names[0], args)
+            }
+            "set" => self.set(&self.expanded(&text)),
+            "history" => self.history(args),
+            "title" => self.title(&self.expanded(&text)),
+            "color" => self.color(args),
+            "tasklist" => self.list_tasks(),
+            "taskkill" => self.end_tasks(args),
+            "shutdown" => self.shut_down(args),
+            "restart" => self.tell(Event::Ask(Request::Restart)),
             "ipconfig" => self.ipconfig(),
-            "git" => self.git(&args),
-            "pnpm" => self.pnpm(&args),
-            "exit" => {
-                (self.emit)(Event::Exit);
-                Ok(())
-            }
-            _ => Err(format!(
-                "{name}: unknown command. Type help to see the list."
-            )),
+            "ping" => self.ping(args),
+            "nslookup" => self.look_up(args),
+            "curl" => self.curl(args),
+            "netstat" => self.list_servers(),
+            "notepad" => self.notepad(args),
+            "start" => self.start(args),
+            "git" => self.git(args),
+            "pnpm" => self.pnpm(args),
+            other => Err(format!("{other}: not available.")),
         }
     }
 
@@ -174,8 +291,33 @@ impl Shell<'_> {
         &self.machine.root
     }
 
+    fn tell(&mut self, event: Event) -> Outcome {
+        (self.emit)(event);
+        Ok(())
+    }
+
+    /// Writes to the terminal, or to the next command or file. Errors always go to the terminal.
     fn line(&mut self, style: Style, text: impl Into<String>) {
-        (self.emit)(Event::Line(style, text.into()));
+        let text = text.into();
+        match &mut self.output {
+            Some(output) if style != Style::Error => {
+                output.bytes += text.len() as u64 + 2;
+                output.full |= output.bytes > TEXT_LIMIT;
+                if !output.full {
+                    output.lines.push(text);
+                }
+            }
+            _ => (self.emit)(Event::Line(style, text)),
+        }
+    }
+
+    fn print(&mut self, text: impl Into<String>) {
+        self.line(Style::Normal, text);
+    }
+
+    /// A remark that is not part of the output.
+    fn note(&mut self, text: impl Into<String>) {
+        (self.emit)(Event::Line(Style::Dim, text.into()));
     }
 
     fn path(&self, input: &str) -> Result<VPath, String> {
@@ -183,226 +325,96 @@ impl Shell<'_> {
         path.map_err(|e| format!("{input}: {e}"))
     }
 
+    /// Finds the files that arguments mean. Patterns stand for all files that fit them.
+    fn files(&self, args: &[String]) -> Result<Vec<VPath>, String> {
+        self.items(args, false)
+    }
+
+    fn items(&self, args: &[String], folders_too: bool) -> Result<Vec<VPath>, String> {
+        let mut found = Vec::new();
+        for arg in args {
+            if !fsops::has_wildcard(arg) {
+                found.push(self.path(arg)?);
+                continue;
+            }
+            let fitting = fsops::expand(self.root(), &self.cwd, arg);
+            let mut fitting = fitting.map_err(|e| format!("{arg}: {e}"))?;
+            fitting.retain(|(_, e)| folders_too || !e.is_dir);
+            if fitting.is_empty() {
+                return Err(format!("{arg}: nothing fits."));
+            }
+            found.extend(fitting.into_iter().map(|(path, _)| path));
+        }
+        Ok(found)
+    }
+
     fn done<T>(&self, result: Result<T, FsError>) -> Result<T, String> {
         result.map_err(|e| e.to_string())
     }
 
-    fn each(
-        &mut self,
-        args: &[String],
-        action: impl Fn(&Self, &VPath) -> Result<(), FsError>,
-    ) -> Outcome {
-        if args.is_empty() {
-            return Err("Write at least one name.".to_owned());
-        }
-        for arg in args {
-            let path = self.path(arg)?;
-            action(self, &path).map_err(|e| format!("{arg}: {e}"))?;
-        }
-        Ok(())
-    }
-
-    fn transfer(
-        &mut self,
-        args: &[String],
-        action: impl Fn(&Self, &VPath, &VPath) -> Result<(), FsError>,
-    ) -> Outcome {
-        let [from, to] = args else {
-            return Err("Usage: copy|move <from> <to>".to_owned());
-        };
-        let from = self.path(from)?;
-        let mut to = self.path(to)?;
-        // Into an existing folder, the item keeps its name.
-        if let Some(name) = from.name()
-            && !to.same_as(&from)
-            && fsops::is_folder(self.root(), &to)
-        {
-            to = to.child(name).map_err(|e| e.to_string())?;
-        }
-        self.done(action(self, &from, &to))
-    }
-
-    fn help(&mut self) -> Outcome {
-        for (name, text) in COMMANDS {
-            let text = format!("  {name:<10}{text}");
-            self.line(Style::Normal, text);
-        }
-        let tip = "Tab completes names, Up and Down recall commands, Ctrl+C cancels.";
-        self.line(Style::Dim, tip);
-        Ok(())
-    }
-
-    fn dir(&mut self, args: &[String]) -> Outcome {
-        let (_, paths) = split_flags(args, &["-l", "-a", "-la", "-al"]);
-        let path = self.path(paths.first().map_or("", String::as_str))?;
-        let mut entries = self.done(fsops::list(self.root(), &path))?;
-        fsops::sort(&mut entries, SortBy::Name, false);
-        self.line(Style::Dim, path.to_string());
-        for e in &entries {
-            if self.job.is_cancelled() {
-                return Err(FsError::Cancelled.to_string());
-            }
-            self.line(Style::Normal, dir_line(e));
-        }
-        let folders = entries.iter().filter(|e| e.is_dir).count();
-        let bytes: u64 = entries.iter().map(|e| e.size).sum();
-        let summary = format!(
-            "Files: {}   Folders: {folders}   {}",
-            entries.len() - folders,
-            size(bytes)
-        );
-        self.line(Style::Dim, summary);
-        Ok(())
-    }
-
-    fn cd(&mut self, args: &[String]) -> Outcome {
-        let Some(target) = args.first() else {
-            let here = self.cwd.to_string();
-            self.line(Style::Normal, here);
-            return Ok(());
-        };
-        let path = self.path(target)?;
-        let real = vpath::resolve(self.root(), &path).map_err(|e| e.to_string())?;
-        if !real.is_dir() {
-            let e = if real.exists() {
-                FsError::NotFolder
-            } else {
-                FsError::NotFound
-            };
-            return Err(format!("{target}: {e}"));
-        }
-        self.cwd = path.clone();
-        (self.emit)(Event::Folder(path));
-        Ok(())
-    }
-
-    fn show_text(&mut self, args: &[String]) -> Outcome {
-        let [file] = args else {
-            return Err("Usage: type <file>".to_owned());
-        };
-        let path = self.path(file)?;
-        let (text, longer) = self.done(fsops::read_text(self.root(), &path, TEXT_LIMIT))?;
-        for line in text.lines() {
-            self.line(Style::Normal, line);
-        }
-        if longer {
-            let note = "Only the first 1 MB is shown.";
-            self.line(Style::Dim, note);
-        }
-        Ok(())
-    }
-
-    fn tree(&mut self, args: &[String]) -> Outcome {
-        let path = self.path(args.first().map_or("", String::as_str))?;
-        self.done(fsops::list(self.root(), &path))?;
-        self.line(Style::Normal, path.to_string());
-        self.branch(&path, "")
-    }
-
-    fn branch(&mut self, folder: &VPath, indent: &str) -> Outcome {
+    fn stop_if_cancelled(&self) -> Outcome {
         if self.job.is_cancelled() {
             return Err(FsError::Cancelled.to_string());
         }
-        let mut entries = self.done(fsops::list(self.root(), folder))?;
-        fsops::sort(&mut entries, SortBy::Name, false);
-        for (i, e) in entries.iter().enumerate() {
-            let last = i + 1 == entries.len();
-            let (elbow, bar) = if last {
-                ("└── ", "    ")
+        Ok(())
+    }
+
+    /// Replaces `%NAME%`. Unknown names stay as they are.
+    fn expanded(&self, text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(start) = rest.find('%') {
+            let after = &rest[start + 1..];
+            let value = after
+                .find('%')
+                .and_then(|end| Some((self.variable(&after[..end])?, end)));
+            out += &rest[..start];
+            if let Some((value, end)) = value {
+                out += &value;
+                rest = &after[end + 1..];
             } else {
-                ("├── ", "│   ")
-            };
-            self.line(Style::Normal, format!("{indent}{elbow}{}", e.name));
-            if e.is_dir
-                && let Ok(child) = folder.child(&e.name)
-            {
-                self.branch(&child, &format!("{indent}{bar}"))?;
+                out.push('%');
+                rest = after;
+            }
+            if out.len() as u64 > TEXT_LIMIT {
+                break;
             }
         }
-        Ok(())
+        out + rest
     }
 
-    fn ipconfig(&mut self) -> Outcome {
-        let ip = self.machine.address;
-        let [a, b, c, _] = ip.octets();
-        for line in [
-            "Ethernet adapter PoofPC (simulated)".to_owned(),
-            format!("   IPv4 . . . . . . : {ip}"),
-            "   Mask . . . . . . : 255.255.255.0".to_owned(),
-            format!("   Gateway  . . . . : {a}.{b}.{c}.1"),
-        ] {
-            self.line(Style::Normal, line);
-        }
-        let note = "These values are invented for this session. \
-                    Your real network is not shown or changed.";
-        self.line(Style::Dim, note);
-        Ok(())
-    }
-
-    fn git(&mut self, args: &[String]) -> Outcome {
-        let request = git::filter(args).map_err(|e| e.to_string())?;
-        let Some(exe) = &self.machine.git else {
-            return Err(
-                "Git is not installed on this PC. Get it at https://git-scm.com".to_owned(),
-            );
-        };
-        let low_disk = "Warning: less than 2 GB of disk space left.".to_owned();
-        let emit = &mut *self.emit;
-        let result = git::run(
-            exe,
-            &self.machine.root,
-            &self.cwd,
-            &request,
-            self.job,
-            &mut |o| {
-                emit(match o {
-                    git::Output::Line(l) => Event::Line(Style::Normal, l),
-                    git::Output::ErrorLine(l) => Event::Line(Style::Dim, l),
-                    git::Output::Progress(p) => Event::Progress(p),
-                    git::Output::LowDisk => Event::Line(Style::Error, low_disk.clone()),
-                });
-            },
-        );
-        match result {
-            Ok(()) => {
-                if matches!(request, git::Request::Clone(_)) {
-                    let text = "Clone finished.";
-                    self.line(Style::Normal, text);
-                }
-                Ok(())
-            }
-            Err(git::RunError::Failed) => Err("Git reported an error.".to_owned()),
-            Err(git::RunError::Cancelled) => Err(match request {
-                git::Request::Clone(_) => "Cancelled. The partial clone was deleted.".to_owned(),
-                git::Request::Other(_) => FsError::Cancelled.to_string(),
-            }),
-            Err(git::RunError::Fs(e)) => Err(e.to_string()),
-            Err(git::RunError::Io(e)) => Err(io_error(&e)),
-        }
-    }
-
-    fn pnpm(&mut self, args: &[String]) -> Outcome {
-        let args = pnpm::filter(args).map_err(|e| e.to_string())?;
-        let emit = &mut *self.emit;
-        let result = pnpm::run(
-            &self.machine.root,
-            &self.cwd,
-            &args,
-            self.machine.git.as_deref(),
-            self.job,
-            &mut |o| {
-                emit(match o {
-                    pnpm::Output::Line(l) => Event::Line(Style::Normal, l),
-                    pnpm::Output::ErrorLine(l) => Event::Line(Style::Dim, l),
-                    pnpm::Output::Server(address) => Event::Server(address),
-                });
-            },
-        );
-        result.map_err(|e| e.to_string())
+    fn variable(&self, name: &str) -> Option<String> {
+        let name = name.to_uppercase();
+        let own = self.env.variables.get(&name).cloned();
+        own.or_else(|| match name.as_str() {
+            "CD" => Some(self.cwd.to_string()),
+            "USERNAME" => Some(self.machine.user.clone()),
+            "COMPUTERNAME" => Some(crate::network::PC_NAME.to_uppercase()),
+            _ => None,
+        })
     }
 }
 
-/// Separates known flags from paths. Unknown words count as paths.
+fn wrong_use(name: &str) -> String {
+    let usage = help::find(name).map_or("", |c| c.usage);
+    format!("Usage: {name} {usage}\nSee examples with: help {name}")
+}
+
+/// These start other programs, change windows or wait for a key.
+fn is_text_command(name: &str) -> bool {
+    let special = [
+        "git", "pnpm", "start", "notepad", "shutdown", "restart", "exit", "cls",
+    ];
+    // An unknown name gets a better message later.
+    help::find(name).is_none_or(|c| !special.contains(&c.names[0]))
+}
+
+fn reads_input(name: &str) -> bool {
+    let readers = ["more", "head", "tail", "find", "findstr", "sort", "wc"];
+    help::find(name).is_none_or(|c| readers.contains(&c.names[0]))
+}
+
+/// Separates known flags from the rest. Unknown words count as the rest.
 fn split_flags<'a>(args: &'a [String], known: &[&'a str]) -> (Vec<&'a str>, Vec<String>) {
     let mut flags = Vec::new();
     let mut paths = Vec::new();
@@ -413,18 +425,6 @@ fn split_flags<'a>(args: &'a [String], known: &[&'a str]) -> (Vec<&'a str>, Vec<
         }
     }
     (flags, paths)
-}
-
-fn dir_line(e: &Entry) -> String {
-    let date = e.modified.map(clock::date_time).unwrap_or_default();
-    let kind = if e.is_dir {
-        "<DIR>".to_owned()
-    } else if e.is_link {
-        "<LINK>".to_owned()
-    } else {
-        size(e.size)
-    };
-    format!("{date:<16}  {kind:>10}  {}", e.name)
 }
 
 /// "512 B", "1.5 KB", "20.0 MB".
@@ -452,15 +452,16 @@ pub fn completions(root: &Path, cwd: &VPath, line: &str) -> Vec<String> {
     for (i, c) in line.char_indices() {
         match c {
             '"' => quoted = !quoted,
-            ' ' | '>' if !quoted => start = i + c.len_utf8(),
+            ' ' | '>' | '|' | '&' if !quoted => start = i + c.len_utf8(),
             _ => {}
         }
     }
     let (before, word) = line.split_at(start);
     let word = word.replace('"', "");
-    if before.trim().is_empty() {
+    // A command also starts after `|` and `&&`.
+    if before.trim().is_empty() || before.trim_end().ends_with(['|', '&']) {
         let typed = word.to_lowercase();
-        let names = COMMANDS.iter().map(|c| c.0);
+        let names = help::COMMANDS.iter().map(|c| c.names[0]);
         return names
             .filter(|n| n.starts_with(&typed))
             .map(|n| format!("{before}{n} "))
@@ -469,7 +470,8 @@ pub fn completions(root: &Path, cwd: &VPath, line: &str) -> Vec<String> {
     let split = word.rfind(['\\', '/']).map_or(0, |i| i + 1);
     let (folder, prefix) = word.split_at(split);
     let prefix = prefix.to_lowercase();
-    let command = before.split_whitespace().next().unwrap_or_default();
+    let command = before.rsplit(['|', '&']).next().unwrap_or_default();
+    let command = command.split_whitespace().next().unwrap_or_default();
     let folders_only = ["cd", "rmdir", "rd"].contains(&command.to_lowercase().as_str());
     let Ok(path) = cwd.join(folder) else {
         return Vec::new();
@@ -489,180 +491,5 @@ pub fn completions(root: &Path, cwd: &VPath, line: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    struct Pc {
-        _tmp: tempfile::TempDir,
-        machine: Machine,
-        cwd: VPath,
-    }
-
-    fn pc() -> Pc {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap().join("files");
-        fs::create_dir(&root).unwrap();
-        let machine = Machine {
-            root,
-            address: random_address(),
-            git: None,
-        };
-        Pc {
-            _tmp: tmp,
-            machine,
-            cwd: VPath::default(),
-        }
-    }
-
-    impl Pc {
-        /// Runs a command and returns its visible output. Errors are marked with "!".
-        fn run(&mut self, line: &str) -> String {
-            let mut out = Vec::new();
-            let mut cwd = None;
-            let job = Job::new().unwrap();
-            Shell {
-                machine: &self.machine,
-                job: &job,
-                cwd: self.cwd.clone(),
-                emit: &mut |e| match e {
-                    Event::Line(Style::Error, l) => out.push(format!("!{l}")),
-                    Event::Line(_, l) => out.push(l),
-                    Event::Folder(f) => cwd = Some(f),
-                    other => out.push(format!("{other:?}")),
-                },
-            }
-            .run(line);
-            self.cwd = cwd.unwrap_or(self.cwd.clone());
-            out.join("\n")
-        }
-
-        fn read(&self, path: &str) -> String {
-            fs::read_to_string(self.machine.root.join(path)).unwrap()
-        }
-    }
-
-    #[test]
-    fn a_working_session() {
-        let mut pc = pc();
-        assert_eq!(pc.run(r#"mkdir docs "my files""#), "");
-        assert_eq!(pc.run("cd docs"), "");
-        assert_eq!(pc.cwd.to_string(), r"C:\docs");
-        assert_eq!(pc.run("echo hello  world > a.txt"), "");
-        assert_eq!(pc.run("echo again >> a.txt"), "");
-        assert_eq!(pc.run("type a.txt"), "hello  world\nagain");
-        assert_eq!(pc.run(r#"copy a.txt "\my files""#), "");
-        assert_eq!(pc.read(r"my files\a.txt"), "hello  world\r\nagain\r\n");
-        assert_eq!(pc.run("ren a.txt b.txt"), "");
-        assert_eq!(pc.run(r"move b.txt \c.txt"), "");
-        assert_eq!(pc.run("cd.."), "");
-        let dir = pc.run("dir");
-        assert!(
-            dir.contains("<DIR>  docs") && dir.contains("c.txt"),
-            "{dir}"
-        );
-        assert!(dir.ends_with("Files: 1   Folders: 2   21 B"), "{dir}");
-        assert_eq!(
-            pc.run("tree"),
-            "C:\\\n├── docs\n├── my files\n│   └── a.txt\n└── c.txt"
-        );
-        assert_eq!(pc.run("del c.txt"), "");
-        assert!(pc.run("type c.txt").starts_with('!'));
-    }
-
-    #[test]
-    fn rmdir_needs_a_flag_for_full_folders_and_never_deletes_the_root() {
-        let mut pc = pc();
-        pc.run(r"mkdir a\b");
-        assert!(pc.run("rmdir a").starts_with("!a: The folder is not empty"));
-        assert!(pc.run(r"rmdir /s \").starts_with('!'));
-        assert!(pc.run("rmdir /s .").starts_with('!'));
-        assert!(pc.run("del .").starts_with('!'));
-        pc.run("echo x > f.txt");
-        assert!(pc.run("rmdir /s f.txt").starts_with('!'));
-        assert_eq!(pc.read("f.txt"), "x\r\n");
-        assert_eq!(pc.run("rmdir /S /q a"), "");
-        assert!(!pc.machine.root.join("a").exists());
-        assert!(pc.machine.root.is_dir());
-    }
-
-    #[test]
-    fn deleting_the_current_folder_moves_up_to_one_that_exists() {
-        let mut pc = pc();
-        pc.run(r"mkdir a\b\c");
-        pc.run(r"cd a\b\c");
-        assert_eq!(pc.run(r"rmdir /s \a\b"), "");
-        assert_eq!(pc.cwd.to_string(), r"C:\a");
-    }
-
-    #[test]
-    fn commands_cannot_leave_the_session() {
-        let mut pc = pc();
-        for line in [
-            "cd ..",
-            r"type ..\marker",
-            r"dir D:\",
-            r"copy \\server\x y",
-            "echo x > nul",
-            "echo x > a.txt:b",
-            r"mkdir C:\..\x",
-            r"ren nothing ..\x",
-        ] {
-            assert!(pc.run(line).starts_with('!'), "{line}");
-        }
-        assert_eq!(pc.cwd, VPath::default());
-        assert_eq!(fs::read_dir(&pc.machine.root).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn mistakes_are_explained() {
-        let mut pc = pc();
-        assert!(pc.run("format c:").contains("unknown command"));
-        assert!(pc.run("dir > x.txt").starts_with("!Only echo"));
-        assert!(pc.run("dir | more").starts_with("!'|'"));
-        assert!(pc.run("git push").contains("not available"));
-        assert!(pc.run("git status").contains("not installed"));
-        assert!(pc.run("cd nowhere").contains("does not exist"));
-    }
-
-    #[test]
-    fn ipconfig_shows_the_session_address_and_says_it_is_simulated() {
-        let mut pc = pc();
-        let text = pc.run("ipconfig");
-        assert!(text.contains(&pc.machine.address.to_string()) && text.contains("simulated"));
-        assert!(pc.machine.address.is_private());
-    }
-
-    #[test]
-    fn help_lists_every_command_and_every_command_exists() {
-        let mut pc = pc();
-        let help = pc.run("help");
-        for (name, _) in COMMANDS {
-            assert!(help.contains(&format!("  {name} ")), "{name}");
-            assert!(!pc.run(name).contains("unknown command"), "{name}");
-        }
-    }
-
-    #[test]
-    fn completion_offers_commands_folders_and_quoted_names() {
-        let mut pc = pc();
-        pc.run(r#"mkdir docs "my files" docs\deep"#);
-        pc.run("echo x > data.txt");
-        let c = |line| completions(&pc.machine.root, &VPath::default(), line);
-        assert_eq!(c("mk"), ["mkdir "]);
-        assert_eq!(c("type D"), ["type docs", "type data.txt"]);
-        assert_eq!(c("cd d"), ["cd docs"]);
-        assert_eq!(c("cd my"), [r#"cd "my files""#]);
-        assert_eq!(c(r#"cd "my f"#), [r#"cd "my files""#]);
-        assert_eq!(c(r"cd docs\"), [r"cd docs\deep"]);
-        assert_eq!(c("echo x > da"), ["echo x > data.txt"]);
-        assert!(c(r"cd ..\").is_empty());
-    }
-
-    #[test]
-    fn sizes_are_readable() {
-        assert_eq!(size(512), "512 B");
-        assert_eq!(size(1536), "1.5 KB");
-        assert_eq!(size(20 << 20), "20.0 MB");
-    }
-}
+#[path = "shell_tests.rs"]
+mod tests;

@@ -5,6 +5,7 @@
 
 use crate::app::App;
 use crate::fsops;
+use crate::settings::Program;
 use crate::vpath::VPath;
 use eframe::egui::{self, Rect, ViewportCommand, pos2, vec2};
 use std::path::{Path, PathBuf};
@@ -98,12 +99,11 @@ fn screenshots(app: &mut App, ctx: &egui::Context, dir: &Path, dev: &Dev) -> boo
     let waited = |ms| dev.since.elapsed() > Duration::from_millis(ms);
     let saved = || dev.ready.swap(false, Ordering::SeqCst);
     let shot = |name: &str| capture(ctx, dir.join(format!("{name}.png")), &dev.ready);
-    let left = Rect::from_min_size(pos2(128.0, 26.0), vec2(520.0, 440.0));
-    let right = Rect::from_min_size(pos2(596.0, 200.0), vec2(560.0, 400.0));
-    let wide = Rect::from_min_size(pos2(128.0, 26.0), vec2(700.0, 560.0));
+    let place = |x, y, w, h| Rect::from_min_size(pos2(x, y), vec2(w, h));
+    let path = |path: &str| VPath::default().join(path).expect("a valid sample path");
     // The page freezes while a window covers it, so `page` and `low` do not overlap.
-    let page = Rect::from_min_size(pos2(440.0, 20.0), vec2(716.0, 486.0));
-    let low = Rect::from_min_size(pos2(150.0, 514.0), vec2(1006.0, 152.0));
+    let page = place(440.0, 20.0, 716.0, 486.0);
+    let low = place(150.0, 514.0, 1006.0, 152.0);
     match dev.stage {
         0 => {
             std::fs::create_dir_all(dir).expect("create the screenshot folder");
@@ -111,7 +111,8 @@ fn screenshots(app: &mut App, ctx: &egui::Context, dir: &Path, dev: &Dev) -> boo
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(1180.0, 720.0)));
             true
         }
-        1 | 4 | 8 => waited(900),
+        // Let the window, the fonts and the results settle before each picture.
+        1 | 7 | 10 | 13 | 16 => waited(1_200),
         2 => {
             shot("desktop");
             true
@@ -121,54 +122,93 @@ fn screenshots(app: &mut App, ctx: &egui::Context, dir: &Path, dev: &Dev) -> boo
                 return false;
             }
             let terminal = app.open_terminal();
-            app.place(terminal, left);
-            app.run_in_terminal(terminal, "cd projects");
+            app.place(terminal, place(128.0, 26.0, 560.0, 560.0));
+            app.run_in_terminal(terminal, "cd projects && tree");
             true
         }
-        5..=7 => {
+        4..=6 => {
             // One command after another, each once the previous one has finished.
-            let lines = ["tree", "echo Remember the milk > todo.txt", "dir"];
-            if app.is_busy(0) {
+            let lines = [
+                "echo Remember the milk > todo.txt",
+                "type plan.md | grep -n \"\\[ \\]\"",
+                "wc plan.md && hash todo.txt",
+            ];
+            if app.is_busy(0) || !waited(100) {
                 return false;
             }
-            app.run_in_terminal(0, lines[dev.stage as usize - 5]);
-            if dev.stage == 7 {
+            app.run_in_terminal(0, lines[dev.stage as usize - 4]);
+            if dev.stage == 6 {
                 let explorer = app.open_explorer();
-                app.place(explorer, right);
-                let folder = "projects";
-                app.browse(explorer, VPath::default().child(folder).unwrap());
+                app.place(explorer, place(640.0, 200.0, 520.0, 400.0));
+                app.browse(explorer, path("projects"));
             }
             true
         }
-        9 => {
+        8 => {
             shot("terminal-and-explorer");
             true
         }
-        10 => {
+        9 => {
             if !saved() {
                 return false;
             }
             app.close_all();
+            app.start(ctx, Program::Settings);
+            app.place(0, place(420.0, 30.0, 560.0, 600.0));
+            app.toggle_start_menu();
+            true
+        }
+        11 => {
+            shot("start-menu-and-settings");
+            true
+        }
+        12 => {
+            if !saved() {
+                return false;
+            }
+            app.toggle_start_menu();
+            app.close_all();
             let terminal = app.open_terminal();
-            app.place(terminal, wide);
+            app.place(terminal, place(620.0, 440.0, 540.0, 210.0));
+            app.run_in_terminal(terminal, "ping -n 100 example.com");
+            app.start(ctx, Program::Tasks);
+            app.place(1, place(620.0, 26.0, 540.0, 370.0));
+            app.edit(path(r"projects\plan.md"));
+            app.place(2, place(128.0, 26.0, 470.0, 480.0));
+            true
+        }
+        // The task manager needs two samples before it can show how busy something is.
+        14 => waited(2_000),
+        15 => {
+            shot("notepad-and-task-manager");
+            true
+        }
+        17 => {
+            if !saved() {
+                return false;
+            }
+            app.cancel(0);
+            app.close_all();
+            let terminal = app.open_terminal();
+            app.place(terminal, place(128.0, 26.0, 700.0, 560.0));
             app.run_in_terminal(terminal, WEB_PROJECT);
             true
         }
-        11 | 12 => {
+        18 | 19 => {
             assert!(!waited(90_000), "the web project was not ready in time");
             if app.is_busy(0) || !waited(300) {
                 return false;
             }
             let lines = ["cd vite-react-flow-template", "pnpm install"];
-            app.run_in_terminal(0, lines[dev.stage as usize - 11]);
+            app.run_in_terminal(0, lines[dev.stage as usize - 18]);
             true
         }
-        13 => !app.is_busy(0) && waited(300),
-        14 => {
+        20 => !app.is_busy(0) && waited(300),
+        21 => {
             shot("install");
             true
         }
-        15 => {
+        22 => {
             if !saved() {
                 return false;
             }
@@ -177,25 +217,25 @@ fn screenshots(app: &mut App, ctx: &egui::Context, dir: &Path, dev: &Dev) -> boo
             app.run_in_terminal(0, "pnpm dev");
             true
         }
-        16 => {
+        23 => {
             assert!(!waited(60_000), "the server did not start");
             app.has_server(0) && app.browser.title() != "Browser"
         }
-        17 | 21 => {
+        24 | 28 => {
             let ready = waited(2_500);
             if ready {
                 app.browser.take_picture();
             }
             ready
         }
-        18 => {
+        25 => {
             let ready = app.browser.has_picture() && waited(300);
             if ready {
                 shot("web-project");
             }
             ready
         }
-        19 => {
+        26 => {
             if !saved() {
                 return false;
             }
@@ -205,7 +245,7 @@ fn screenshots(app: &mut App, ctx: &egui::Context, dir: &Path, dev: &Dev) -> boo
             app.run_in_terminal(terminal, "cd vite-react-flow-template");
             true
         }
-        20 => {
+        27 => {
             let ready = !app.is_busy(2) && waited(300);
             if ready {
                 let edit = "echo body { --xy-background-color: teal } >> src/index.css";
@@ -213,7 +253,7 @@ fn screenshots(app: &mut App, ctx: &egui::Context, dir: &Path, dev: &Dev) -> boo
             }
             ready
         }
-        22 => {
+        29 => {
             assert!(!waited(20_000), "there was no picture of the page");
             let ready = app.browser.has_picture() && waited(300);
             if ready {
@@ -221,7 +261,7 @@ fn screenshots(app: &mut App, ctx: &egui::Context, dir: &Path, dev: &Dev) -> boo
             }
             ready
         }
-        23 => {
+        30 => {
             if saved() {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
                 return true;
@@ -241,17 +281,20 @@ fn sample_files(root: &Path) {
         (r"projects\weather-app\README.md", 900),
         (r"projects\recipes\pasta.txt", 400),
         (r"projects\recipes\bread.txt", 2_300),
-        (r"projects\plan.md", 5_600),
     ] {
         let text = "Sample text for the screenshots.\r\n".repeat(size / 34 + 1);
         fsops::write(root, &p(path), &text, false).expect("write a sample file");
     }
+    let plan = "# Weather app\r\n\r\n- [x] Draw the sun\r\n- [x] Pick the colors\r\n\
+                - [ ] Show the week\r\n- [ ] Add a rain sound\r\n\r\n\
+                Everything here is gone after closing PoofPC,\r\nand that is the point.\r\n";
+    fsops::write(root, &p(r"projects\plan.md"), plan, false).expect("write the plan");
 }
 
 /// Returns whether to go on to the next stage.
 fn measure(app: &mut App, ctx: &egui::Context, file: &Path, dev: &mut Dev) -> bool {
     let now = Instant::now();
-    let recording = matches!(dev.stage, 4 | 7);
+    let recording = matches!(dev.stage, 4 | 7 | 10);
     if let Some(last) = dev.last_frame.replace(now)
         && recording
     {
@@ -329,9 +372,28 @@ fn measure(app: &mut App, ctx: &egui::Context, file: &Path, dev: &mut Dev) -> bo
             dev.report.push(format!(
                 "clone cancelled and deleted after: {ms} ms, folder left: {left}"
             ));
-            std::fs::write(file, dev.report.join("\n") + "\n").expect("write the report");
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+            app.close_all();
+            // Close to the largest file that Notepad edits.
+            let text = "A line of text that is about sixty characters long, ñ too.\r\n";
+            let path = VPath::default().child("large.txt").unwrap();
+            let text = text.repeat(500 * 1024 / text.len());
+            fsops::write(&app.machine.root, &path, &text, false).expect("write a large file");
+            app.edit(path);
             true
+        }
+        9 => waited(1_500),
+        10 => {
+            // As if somebody typed one letter in every frame.
+            ctx.input_mut(|i| i.events.push(egui::Event::Text("x".to_owned())));
+            let done = waited(3_000);
+            if done {
+                dev.report
+                    .push(frames("typing in a file of 500 KB", &dev.frames));
+                std::fs::write(file, dev.report.join("\n") + "\n").expect("write the report");
+                app.close_all();
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            done
         }
         _ => false,
     }

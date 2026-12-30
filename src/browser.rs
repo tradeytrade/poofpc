@@ -197,6 +197,27 @@ impl Browser {
         self.note.clear();
     }
 
+    pub fn is_running(&self) -> bool {
+        self.engine.as_ref().is_some_and(Engine::is_ready)
+    }
+
+    /// Ends the engine and everything it runs. Opening the browser again starts a new one.
+    pub fn end(&mut self) {
+        let data = self.data.clone();
+        let Some(processes) = self.engine.as_ref().and_then(Engine::retire) else {
+            return;
+        };
+        self.renew(data);
+        // The next engine waits for these before it uses the same data.
+        processes.expect();
+        std::thread::spawn(move || processes.end(Duration::from_secs(3)));
+    }
+
+    /// Starts over with other data. Returns the old engine, which has to be retired.
+    pub fn renew(&mut self, data: PathBuf) -> Option<Engine> {
+        std::mem::replace(self, Self::new(self.parent, data)).engine
+    }
+
     /// Hides the window of the app at once, because closing the engine takes a moment.
     pub fn close(&mut self) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
@@ -324,22 +345,19 @@ impl Browser {
     fn update_downloads(&mut self, machine: &Machine, tasks: &Tasks) -> bool {
         // One at a time finds its place on the disk, so that no two get the same.
         let is_new = |d: &&mut Saving| d.path.is_none() && d.error.is_none();
-        if let Some(task) = &self.choosing {
-            let (mut results, done) = task.poll();
-            if done {
-                self.choosing = None;
-                if let Some(saving) = self.downloads.iter_mut().find(is_new) {
-                    match results.pop() {
-                        Some(Ok((path, real))) => {
-                            saving.download.save_to(Some(&real));
-                            path.name().unwrap_or_default().clone_into(&mut saving.name);
-                            saving.path = Some(path);
-                        }
-                        result => {
-                            saving.download.save_to(None);
-                            let error = result.and_then(Result::err).unwrap_or(FsError::Cancelled);
-                            saving.error = Some(error.to_string());
-                        }
+        if let Some(result) = self.choosing.as_ref().and_then(Task::result) {
+            self.choosing = None;
+            if let Some(saving) = self.downloads.iter_mut().find(is_new) {
+                match result {
+                    Some(Ok((path, real))) => {
+                        saving.download.save_to(Some(&real));
+                        path.name().unwrap_or_default().clone_into(&mut saving.name);
+                        saving.path = Some(path);
+                    }
+                    result => {
+                        saving.download.save_to(None);
+                        let error = result.and_then(Result::err).unwrap_or(FsError::Cancelled);
+                        saving.error = Some(error.to_string());
                     }
                 }
             }
@@ -622,7 +640,7 @@ fn show_download(ui: &mut Ui, saving: &mut Saving) -> bool {
                 && saving.error.is_none()
             {
                 let part = received as f32 / total as f32;
-                let bar = egui::ProgressBar::new(part).fill(theme::SELECTION);
+                let bar = egui::ProgressBar::new(part).fill(theme::selection());
                 ui.add(bar.desired_width(140.0).show_percentage());
             }
             let state = match (&saving.error, saving.progress) {
@@ -752,4 +770,4 @@ mod tests {
 /// Tests with the real engine, in a file of their own.
 #[cfg(test)]
 #[path = "browser_tests.rs"]
-mod engine_tests;
+pub mod engine_tests;

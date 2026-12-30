@@ -1,27 +1,48 @@
 //! The terminal window.
 
+use crate::command_line;
 use crate::git::Progress;
-use crate::shell::{self, Event, Machine, Shell, Style};
+use crate::job::Job;
+use crate::network::PC_NAME;
+use crate::processes::{Kind, Process, new_id};
+use crate::shell::{self, Env, Event, Machine, More, Request, Shell, Style};
 use crate::tasks::{Task, Tasks};
 use crate::text_field;
 use crate::text_view::TextView;
 use crate::theme;
 use crate::vpath::VPath;
 use eframe::egui::{self, EventFilter, FontId, Id, Key, Modifiers, RichText, Ui};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::mpsc::SyncSender;
 
 const SCROLLBACK: usize = 10_000;
+const LONGEST_HISTORY: usize = 1_000;
+
+/// The command that is running.
+struct Running {
+    id: u32,
+    line: String,
+    task: Task<Event>,
+}
 
 pub struct Terminal {
     view: TextView,
     cwd: VPath,
     input: String,
     history: Vec<String>,
+    variables: BTreeMap<String, String>,
+    title: Option<String>,
+    /// Background and text, chosen with `color`.
+    colors: Option<(u8, u8)>,
     /// Which history entry is shown, if any.
     recalled: Option<usize>,
-    task: Option<Task<Event>>,
+    running: Option<Running>,
     progress: Option<Progress>,
-    /// The pages that the running command offers.
-    servers: Vec<String>,
+    /// `more` waits for a key. The number says how many lines are left.
+    more: Option<(usize, SyncSender<More>)>,
+    /// The pages that the running command offers, each with its own process number.
+    servers: Vec<(u32, String)>,
     completing: Option<Task<Vec<String>>>,
     /// The offered completions and which one is in the input.
     offers: Option<(Vec<String>, usize)>,
@@ -36,6 +57,7 @@ pub struct Outcome {
     pub exit: bool,
     /// A page to show in the browser.
     pub page: Option<String>,
+    pub requests: Vec<Request>,
 }
 
 impl Terminal {
@@ -50,9 +72,13 @@ impl Terminal {
             cwd: VPath::default(),
             input: String::new(),
             history: Vec::new(),
+            variables: BTreeMap::new(),
+            title: None,
+            colors: None,
             recalled: None,
-            task: None,
+            running: None,
             progress: None,
+            more: None,
             servers: Vec::new(),
             completing: None,
             offers: None,
@@ -61,17 +87,39 @@ impl Terminal {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.task.is_some()
+        self.running.is_some()
     }
 
     pub fn cancel(&self) {
-        if let Some(task) = &self.task {
-            task.job.cancel();
+        if let Some(running) = &self.running {
+            running.task.job.cancel();
         }
     }
 
-    pub fn servers(&self) -> &[String] {
-        &self.servers
+    pub fn title(&self) -> &str {
+        self.title.as_deref().unwrap_or("Terminal")
+    }
+
+    pub fn servers(&self) -> impl Iterator<Item = &str> {
+        self.servers.iter().map(|(_, address)| address.as_str())
+    }
+
+    /// The running command and its servers.
+    pub fn processes(&self) -> Vec<Process> {
+        let Some(running) = &self.running else {
+            return Vec::new();
+        };
+        let name = running.line.split_whitespace().next().unwrap_or_default();
+        let mut command = Process::new(running.id, Kind::Command, name, &running.line);
+        command.job = Arc::downgrade(&running.task.job);
+        let servers = self.servers.iter();
+        let servers =
+            servers.map(|(id, address)| Process::new(*id, Kind::Server, "server", address));
+        std::iter::once(command).chain(servers).collect()
+    }
+
+    fn prompt(&self, machine: &Machine) -> String {
+        format!("{}@{PC_NAME} {}>", machine.user, self.cwd)
     }
 
     #[cfg(test)]
@@ -87,7 +135,7 @@ impl Terminal {
     /// Runs a line as if the user had typed it.
     pub fn submit(&mut self, line: String, machine: &Machine, tasks: &Tasks) {
         self.view
-            .push(Style::Input, &format!("{}> {line}", self.cwd));
+            .push(Style::Input, &format!("{} {line}", self.prompt(machine)));
         self.view.scroll_to_end = true;
         self.recalled = None;
         self.offers = None;
@@ -96,20 +144,29 @@ impl Terminal {
         }
         if self.history.last() != Some(&line) {
             self.history.push(line.clone());
+            if self.history.len() > LONGEST_HISTORY {
+                self.history.remove(0);
+            }
         }
         let machine = machine.clone();
         let cwd = self.cwd.clone();
-        let started = tasks.start(move |job, emit| {
-            Shell {
-                machine: &machine,
-                job,
-                cwd,
-                emit,
-            }
-            .run(&line);
+        let env = Env {
+            history: self.history.clone(),
+            variables: self.variables.clone(),
+            rows: Some(self.view.visible_rows),
+        };
+        let typed = line.clone();
+        let started = tasks.start(move |job: &Job, emit| {
+            Shell::new(&machine, job, cwd, env, emit).run(&line);
         });
         match started {
-            Ok(task) => self.task = Some(task),
+            Ok(task) => {
+                self.running = Some(Running {
+                    id: new_id(),
+                    line: typed.trim().to_owned(),
+                    task,
+                });
+            }
             Err(e) => self.view.push(Style::Error, &e.to_string()),
         }
     }
@@ -117,8 +174,8 @@ impl Terminal {
     /// Takes in the results of background work.
     pub fn update(&mut self) -> Outcome {
         let mut outcome = Outcome::default();
-        if let Some(task) = &self.task {
-            let (events, done) = task.poll();
+        if let Some(running) = &self.running {
+            let (events, done) = running.task.poll();
             for event in events {
                 match event {
                     Event::Line(style, text) => self.view.push(style, &text),
@@ -130,13 +187,32 @@ impl Terminal {
                         if self.servers.is_empty() {
                             outcome.page = Some(address.clone());
                         }
-                        self.servers.push(address);
+                        self.servers.push((new_id(), address));
                     }
                     Event::Exit => outcome.exit = true,
+                    Event::Variable(name, Some(value)) => {
+                        self.variables.insert(name, value);
+                    }
+                    Event::Variable(name, None) => {
+                        self.variables.remove(&name);
+                    }
+                    Event::ForgetHistory => self.history.clear(),
+                    Event::Title(title) => self.title = title,
+                    Event::Colors(colors) => {
+                        self.colors = colors;
+                        let text = colors.map(|c| theme::PALETTE[usize::from(c.1 % 16)]);
+                        self.view.color = text;
+                    }
+                    Event::More(left, reply) => {
+                        self.more = Some((left, reply));
+                        self.view.scroll_to_end = true;
+                    }
+                    Event::Ask(request) => outcome.requests.push(request),
                 }
             }
             if done {
-                self.task = None;
+                self.running = None;
+                self.more = None;
                 self.progress = None;
                 self.servers.clear();
                 self.view.scroll_to_end = true;
@@ -160,12 +236,17 @@ impl Terminal {
     }
 
     pub fn show(&mut self, ui: &mut Ui, id: Id, active: bool, machine: &Machine, tasks: &Tasks) {
+        if let Some((back, _)) = self.colors {
+            let color = theme::PALETTE[usize::from(back % 16)];
+            ui.painter()
+                .rect_filled(ui.max_rect().expand(6.0), 6, color);
+        }
         if self.is_busy() {
-            self.show_progress(ui);
+            self.show_progress(ui, active);
         }
         let input_id = id.with("input");
         if active {
-            self.handle_copy(ui, input_id);
+            self.handle_copy(ui, input_id, machine);
         }
         let mut submitted = false;
         let mut view = std::mem::replace(&mut self.view, TextView::new(0));
@@ -203,7 +284,28 @@ impl Terminal {
         }
     }
 
-    fn show_progress(&mut self, ui: &mut Ui) {
+    /// The key that `more` waits for.
+    fn page_key(&mut self, ui: &mut Ui, active: bool) {
+        if active && ui.memory(|m| m.focused().is_none()) {
+            let keys = [
+                (Key::Space, More::Page),
+                (Key::Enter, More::Line),
+                (Key::Q, More::Quit),
+                (Key::Escape, More::Quit),
+            ];
+            let pressed = keys
+                .iter()
+                .find(|(key, _)| ui.input_mut(|i| i.consume_key(Modifiers::NONE, *key)));
+            if let Some((_, answer)) = pressed
+                && let Some((_, reply)) = self.more.take()
+            {
+                let _ = reply.try_send(*answer);
+            }
+        }
+    }
+
+    fn show_progress(&mut self, ui: &mut Ui, active: bool) {
+        self.page_key(ui, active);
         egui::Panel::bottom(ui.scope_id().with("progress"))
             .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 6)))
             .show(ui, |ui| {
@@ -211,10 +313,17 @@ impl Terminal {
                     if ui.button("Cancel").clicked() {
                         self.cancel();
                     }
+                    let waiting = self.more.as_ref().map(|(left, _)| {
+                        format!("{left} more lines. Space: next page   Enter: next line   Q: end")
+                    });
                     match &self.progress {
+                        _ if waiting.is_some() => {
+                            let left = egui::Layout::left_to_right(egui::Align::Center);
+                            ui.with_layout(left, |ui| ui.weak(waiting.unwrap_or_default()));
+                        }
                         Some(p) => {
                             let bar = egui::ProgressBar::new(f32::from(p.percent) / 100.0)
-                                .fill(theme::SELECTION)
+                                .fill(theme::selection())
                                 .text(RichText::new(&p.label).size(12.0));
                             ui.add(bar);
                         }
@@ -232,7 +341,7 @@ impl Terminal {
     }
 
     /// Ctrl+C copies the selected output. Without a selection it cancels the running command.
-    fn handle_copy(&mut self, ui: &Ui, input_id: Id) {
+    fn handle_copy(&mut self, ui: &Ui, input_id: Id, machine: &Machine) {
         if !ui.input(|i| i.events.contains(&egui::Event::Copy)) {
             return;
         }
@@ -241,8 +350,10 @@ impl Terminal {
         } else if self.is_busy() {
             self.cancel();
         } else if !self.has_selected_input(ui, input_id) {
-            self.view
-                .push(Style::Input, &format!("{}> {}^C", self.cwd, self.input));
+            self.view.push(
+                Style::Input,
+                &format!("{} {}^C", self.prompt(machine), self.input),
+            );
             self.input.clear();
         }
     }
@@ -263,8 +374,8 @@ impl Terminal {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             let font = FontId::monospace(theme::MONO_SIZE);
-            let prompt = RichText::new(format!("{}> ", self.cwd)).font(font.clone());
-            ui.label(prompt.color(theme::MINT));
+            let prompt = RichText::new(format!("{} ", self.prompt(machine))).font(font.clone());
+            ui.label(prompt.color(theme::accent()));
 
             // Typing and pasting always work in the front terminal, wherever it was last clicked.
             if active && ui.memory(|m| m.focused().is_none()) {
@@ -295,6 +406,7 @@ impl Terminal {
             let response = text_field::show(ui, id, &mut self.input, |ui, edit| {
                 let edit = edit
                     .font(font)
+                    .char_limit(command_line::LONGEST)
                     .frame(egui::Frame::NONE)
                     .margin(egui::Margin::ZERO)
                     .desired_width(f32::INFINITY)
@@ -341,6 +453,35 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_terminal_remembers_its_variables_title_and_colors_until_it_is_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let machine = Machine::new(std::fs::canonicalize(tmp.path()).unwrap(), None);
+        let tasks = Tasks::new(egui::Context::default());
+        let mut t = Terminal::new();
+        let run = |t: &mut Terminal, line: &str| {
+            t.submit(line.to_owned(), &machine, &tasks);
+            let mut requests = Vec::new();
+            while t.is_busy() {
+                requests.extend(t.update().requests);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            requests
+        };
+        run(&mut t, "set NAME=ñ");
+        run(&mut t, "title Window %NAME%");
+        run(&mut t, "color 1f");
+        assert_eq!((t.title(), t.colors), ("Window ñ", Some((1, 15))));
+        assert_eq!(run(&mut t, "restart"), [Request::Restart]);
+        run(&mut t, "history /c");
+        assert!(t.history.is_empty());
+        assert_eq!(
+            (Terminal::new().title(), Terminal::new().colors),
+            ("Terminal", None)
+        );
+        assert!(t.processes().is_empty());
+    }
 
     #[test]
     fn history_moves_both_ways_and_ends_with_an_empty_line() {

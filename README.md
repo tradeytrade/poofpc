@@ -18,8 +18,9 @@
 **Clone a web project, run it, see it in the built-in browser. Close the window and poof: the project, its
 `node_modules` and the browser data are deleted.**
 
-PoofPC is a small Windows app that looks like a computer of its own, with a desktop, a terminal, a file explorer and a
-browser. Use it to try a project without leaving gigabytes behind, look around a repository or make a mess.
+PoofPC is a small Windows app that looks like a computer of its own, with a desktop, a start menu, a terminal, a file
+explorer, Notepad, a task manager and a browser. Use it to try a project without leaving gigabytes behind, look around a
+repository or make a mess.
 
 **[⬇ Download PoofPC.exe](https://github.com/tradeytrade/poofpc/releases/latest/download/PoofPC.exe)** · Windows 10
 or 11, 64-bit · nothing to install · no admin rights · no telemetry
@@ -30,13 +31,17 @@ or 11, 64-bit · nothing to install · no admin rights · no telemetry
 
 ## Features
 
-- **Disposable by default.** Each window is a fresh `C:\` that disappears when you close it.
+- **Disposable by default.** Each window is a fresh `C:\` that disappears when you close it. **Restart** in the start menu
+  gives you a clean one at once.
 - **Runs web projects** with your installed Node and pnpm. When the local server is ready, its page opens by itself, and
   hot reload works. The taskbar shows running servers with **Open** and **Stop**. Read first
   [how pnpm runs](#how-pnpm-runs).
 - **A disposable browser** with its own cookies and history. Downloads go to `C:\Downloads` inside the session.
-- **A terminal** with history, Tab completion, copy and paste, and Ctrl+C to cancel.
-- **A file explorer** with sorting, copy, cut, paste, rename, delete and a text viewer. It stays in sync with the terminal.
+- **A terminal** with [over 50 commands](#commands), pipes, `&&`, wildcards, history, Tab completion and Ctrl+C.
+- **A file explorer** with sorting, copy, cut, paste, rename and delete. It stays in sync with the terminal.
+- **Notepad** to write and edit text files, and a **task manager** that shows only what runs inside PoofPC.
+- **Your own look.** Choose a name, a wallpaper, an accent color and your apps. These
+  [settings](#what-is-kept) are the only thing PoofPC keeps.
 - **Fast Git clones** of public repositories, with live progress and a Cancel button.
 - **Light.** One small `.exe` that uses almost no CPU when idle. The browser only starts when you open it.
 
@@ -44,9 +49,13 @@ or 11, 64-bit · nothing to install · no admin rights · no telemetry
 |---|---|
 | ![A terminal after cloning a project and running pnpm install](docs/install.png) | ![A second terminal changes a style, and the page in the browser changes color at once](docs/live-edit.png) |
 
-| Empty desktop | Terminal and files |
+| Terminal and files | Notepad and task manager |
 |---|---|
-| ![The PoofPC desktop with five icons and a taskbar](docs/desktop.png) | ![A terminal and a file explorer showing the same files](docs/terminal-and-explorer.png) |
+| ![A terminal using pipes next to a file explorer showing the same files](docs/terminal-and-explorer.png) | ![Notepad with a plan, and the task manager listing the apps and a running command](docs/notepad-and-task-manager.png) |
+
+| Start menu and settings | Empty desktop |
+|---|---|
+| ![The start menu with its search field, and the settings with wallpapers and colors](docs/start-menu-and-settings.png) | ![The PoofPC desktop with six icons and a taskbar](docs/desktop.png) |
 
 ## Quick start
 
@@ -69,6 +78,8 @@ or 11, 64-bit · nothing to install · no admin rights · no telemetry
    echo body { --xy-background-color: teal } >> src/index.css
    ```
 
+   Or edit it with `notepad src/index.css`.
+
    The page follows at once. While another window covers it, it shows a still picture: click the page to bring it back.
 4. Press Ctrl+C in the first terminal to stop the server, or just close the window. Poof.
 
@@ -77,22 +88,61 @@ Git, Node or pnpm.
 
 ## Commands
 
-| Command | What it does |
+`help` lists them all. `help <command>` or `<command> /?` explains one with examples. Names in brackets do the same.
+
+| Files and folders | |
 |---|---|
-| `help` | Shows the list of commands |
-| `dir`, `ls` | Lists a folder |
+| `dir` (`ls`), `tree` | Lists a folder, or shows it as a tree |
 | `cd` | Changes folder |
-| `mkdir` | Creates folders |
-| `rmdir` | Deletes an empty folder; `rmdir /s` includes its contents |
-| `type`, `cat` | Shows a text file, up to 1 MB |
-| `echo` | Prints text; `>` writes it to a file and `>>` appends it |
-| `copy`, `move`, `ren`, `del` | Copies, moves, renames and deletes |
-| `tree` | Shows folders as a tree |
-| `cls` | Clears the screen |
-| `ipconfig` | Shows a made-up private address, labelled as simulated |
+| `mkdir` (`md`), `rmdir` (`rd`) | Creates folders; deletes an empty one, or a full one with `/s` |
+| `copy` (`cp`), `move` (`mv`), `ren` (`rename`), `del` (`erase`, `rm`) | Copies, moves, renames and deletes |
+| `touch` | Creates an empty file, or updates its date |
+| `where` | Finds files by name in this folder and below |
+| `attrib` | Shows attributes, without changing them |
+| `hash` | Shows the SHA-256 of files |
+| `zip`, `unzip` | Packs files; unpacks into a new folder |
+
+| Text | |
+|---|---|
+| `type` (`cat`), `more` | Shows text, whole or page by page |
+| `echo` | Prints text |
+| `head`, `tail` | Shows the first or last lines |
+| `find` | Shows the lines with a text |
+| `findstr` (`grep`) | Shows the lines that fit a regular expression; `-r` searches a whole folder |
+| `sort`, `wc` | Sorts lines; counts lines, words and bytes |
+| `fc` (`diff`) | Compares two files |
+
+| System | |
+|---|---|
+| `help`, `cls` (`clear`), `exit` | Explains commands, clears the screen, closes the terminal |
+| `ver`, `hostname`, `whoami`, `uptime` | Describes this pretend PC, never your real one |
+| `systeminfo` | The same in detail. The hardware is made up and labelled as simulated |
+| `date`, `time` | Shows them, without changing them |
+| `set` | Variables of this terminal, used as `%NAME%` |
+| `history`, `title`, `color` | What you typed, the window title and its colors |
+| `tasklist`, `taskkill` | Shows or ends what runs inside PoofPC, and nothing else |
+| `shutdown`, `restart` | Closes PoofPC, or starts over with a clean session |
+
+| Network | |
+|---|---|
+| `curl` | Downloads a page or file with GET; `-o` saves it in the session, up to 200 MB |
+| `ping`, `nslookup` | Only for public names and addresses |
+| `netstat` | Shows the servers that run in PoofPC, and nothing else |
+| `ipconfig` | Shows a made-up address, labelled as simulated |
+
+| Apps and projects | |
+|---|---|
+| `notepad` | Writes or edits a text file |
+| `start` | Opens a file in Notepad, a folder in Files or a web address in the PoofPC browser |
 | `git` | `clone`, `status`, `log`, `diff`, `branch`, `checkout`, `pull` |
 | `pnpm` | `install`, `start`, `dev`, `build`, `test`, `run <script>` |
-| `exit` | Closes the terminal |
+
+- `a | b` hands the text of one command to the next, as in `dir | find "readme"`. `a && b` runs the second only if the first
+  worked. `>` writes the text to a file and `>>` adds to it.
+- `*` and `?` stand for any letters in the last part of a path, as in `copy *.md docs`. They never match links, and `del`
+  with them never deletes folders.
+- PoofPC runs these commands itself, without `cmd` or PowerShell. Only `git` and `pnpm` start programs of your PC, and they
+  do not work in pipes.
 
 `git clone` only downloads the latest version of the default branch, which is much faster. Add `--full-history` for
 everything. Only public `https://` repositories work, and only a short list of options is accepted.
@@ -138,6 +188,19 @@ data next to it, in `browser`.
 
 This is normal deletion, **not secure erasure**. Recovery software may be able to bring files back.
 
+**Restart** does the same without closing the app: after you confirm, it shows a clean desktop at once, and ends and deletes
+the old session in the background.
+
+## What is kept
+
+**Your settings are the only thing PoofPC keeps after you close it:** the user name you chose for PoofPC, the wallpaper, the
+accent color, and which apps are on the desktop, on the taskbar and open at startup. History, paths, addresses and files are
+never among them, and PoofPC never reads your Windows user name.
+
+They are in `%LOCALAPPDATA%\PoofPC\settings.json`. To go back to the defaults, choose **Reset settings** in Settings. To
+delete them, close PoofPC and delete that file, for example by pasting `%LOCALAPPDATA%\PoofPC` in the address bar of
+Windows Explorer. PoofPC works without it.
+
 ## Limitations
 
 - **PoofPC is not a virtual machine or a security sandbox.** The only code it runs from a session is a project's, through
@@ -151,8 +214,11 @@ This is normal deletion, **not secure erasure**. Recovery software may be able t
 - Some projects use `npx` in their install script, which can fail together with pnpm on Windows. The project often runs
   anyway.
 - A page pauses while another PoofPC window or menu covers it.
-- There is no text editor. `echo` can create a file or add a line to it.
-- The terminal has its own small set of commands. It is not `cmd` or PowerShell: there are no pipes, wildcards or batch files.
+- Notepad edits UTF-8 text files up to 512 KB. It shows other text files, up to their first 1 MB, without changing them.
+- The terminal has its own commands. It is not `cmd` or PowerShell, and it cannot run batch files. Commands work with texts
+  of up to 16 MB.
+- `unzip` refuses archives with links, passwords, unsafe names, more than 50,000 files or more than 2 GB of content.
+- `ping` only works with IPv4, and many networks and servers ignore it.
 - You cannot drag files in from Windows, or out to it.
 - Git cannot use private repositories, `push`, submodules or Git LFS.
 - Symbolic links are never followed, and links inside repositories become plain text files.
@@ -175,23 +241,25 @@ They solve different problems. **To run code you do not trust, use Windows Sandb
 
 ## Measured performance
 
-Release build 0.2.0 on Windows 11 with an Intel Core i5-12400F, 16 GB of RAM and an NVIDIA RTX 3060. Your results
+Release build 0.3.0 on Windows 11 with an Intel Core i5-12400F, 16 GB of RAM and an NVIDIA RTX 3060. Your results
 will differ. Frame rates were measured on a 165 Hz screen, so 165 fps is the most it could show.
 
 | What | Result |
 |---|---|
-| Window visible after starting | 181–187 ms (226 ms the first time) |
+| Window visible after starting | 184–216 ms (391 ms the first time) |
 | CPU when idle, browser closed or on its start page | below 0.1% of one core |
-| Memory when idle, browser closed | 67 MB (59 MB private) |
-| Memory with the browser open on its start page | 356 MB in 7 processes (197 MB private) |
+| Memory when idle, browser closed | 66–67 MB (58–60 MB private) |
+| Memory with the browser open on its start page | 358–359 MB in 7 processes (200–201 MB private) |
 | Listing and sorting 50,000 files | 0.07 s, in the background |
-| Scrolling through 50,000 files | 165 fps; 99% of frames within 6.4 ms, worst 8.1 ms |
-| During the first 12 s of cloning `rust-lang/rust` | 165 fps; 99% of frames within 6.6 ms, worst 15.1 ms |
-| Window gone after closing | 13–15 ms |
-| Session deleted and app ended, empty session | 89–95 ms (0.36 s with the browser open) |
-| The project of the quick start: clone, install, server ready | 0.9 s, 3.9 s, 0.7 s |
-| Closing with that project running, 6,293 files | window gone in 5 ms, all deleted in 1.3 s |
-| Size of the `.exe` | 8.2 MB |
+| Scrolling through 50,000 files | 165 fps; 99% of frames within 6.4 ms, worst 12.1 ms |
+| Typing in a file of 500 KB in Notepad | 165 fps; 99% of frames within 7.0 ms, worst 8.1 ms |
+| During the first 12 s of cloning `rust-lang/rust` | 165 fps; 99% of frames within 6.4 ms, worst 6.7 ms |
+| Window gone after closing | 14–31 ms |
+| Session deleted and app ended, empty session | 92–95 ms (0.38–0.40 s with the browser open) |
+| Restart with the browser open | old session and its programs gone 0.35 s after the click |
+| The project of the quick start: clone, install, server ready | 0.7 s, 3.7 s, 0.6 s |
+| Closing with that project running, 6,011 files | window gone in 6 ms, all deleted in 1.3 s |
+| Size of the `.exe` | 9.3 MB |
 
 With version 0.1.0, a complete clone of `rust-lang/rust` took 26 to 32 seconds, and deleting it 16 to 20 seconds. After you
 close a session that large, PoofPC keeps deleting in the background with no window until it is done.
@@ -211,7 +279,6 @@ cargo build --release
 
 Ideas, not promises:
 
-- Wildcards such as `*.txt` in `dir`, `copy` and `del`
 - Saving a file from a session to your real PC, on request
 - Search in the explorer
 - A signed executable
