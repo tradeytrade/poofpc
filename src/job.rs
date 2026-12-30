@@ -386,6 +386,18 @@ pub mod tests {
             .collect()
     }
 
+    /// What still runs of the family and of these ids: the processor time and memory of each.
+    pub fn running(ids: &[u32]) -> Vec<(u32, Duration, u64)> {
+        let mut all = family_ids();
+        all.extend(ids.iter().filter(|id| !family_ids().contains(id)));
+        let open = |id: u32| Some((id, open_process(id).filter(|p| !has_ended(p))?));
+        all.into_iter()
+            .filter_map(open)
+            .map(|(id, process)| (id, usage_of(process.as_raw_handle())))
+            .map(|(id, used)| (id, used.cpu, used.memory >> 20))
+            .collect()
+    }
+
     /// The ids of the processes that are expected to end.
     pub fn ending_ids() -> Vec<u32> {
         ENDING.lock().unwrap().keys().copied().collect()

@@ -151,11 +151,14 @@ fn helper_browser() {
                 processes.extend(family_ids().into_iter().map(watch));
                 let outside = job::tests::ending_ids();
                 assert!(!outside.is_empty() || when != "while starting" || escapes == 0);
-                processes.extend(outside.into_iter().map(watch));
+                processes.extend(outside.iter().copied().map(watch));
                 let start = Instant::now();
                 let patience = Duration::from_secs(10);
+                let report =
+                    explain_slow_closing(Path::new(&root).with_file_name("probe"), outside.clone());
                 let gone = job::end_family(patience);
                 let forced = start.elapsed() >= patience;
+                report();
                 processes.retain(|p| !ends_within(p, Duration::ZERO));
                 println!("GONE {gone}, forced {forced}, running {}", processes.len());
                 println!("DELETED {:?}", session.close());
@@ -163,6 +166,44 @@ fn helper_browser() {
             }
             _ => panic!("unknown order {order}"),
         }
+    }
+}
+
+/// Tells on the error output how closing went, and why if it was slow: what still ran and whether it was
+/// working, and how long the disk and a short sleep took at worst. Checks nothing.
+fn explain_slow_closing(probe: PathBuf, outside: Vec<u32>) -> impl FnOnce() {
+    let start = Instant::now();
+    let (stop, stopped) = channel::<()>();
+    let watcher = std::thread::spawn(move || {
+        let mut slowest = [Duration::ZERO; 2];
+        let mut left = Vec::new();
+        let pause = Duration::from_millis(400);
+        let ended = |r| r != Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+        loop {
+            let before = Instant::now();
+            if ended(stopped.recv_timeout(pause)) {
+                break;
+            }
+            slowest[0] = slowest[0].max(before.elapsed().saturating_sub(pause));
+            let before = Instant::now();
+            let written = fs::File::create(&probe).and_then(|mut f| {
+                f.write_all(&[1; 4096])?;
+                f.sync_all()
+            });
+            slowest[1] = slowest[1].max(before.elapsed());
+            let _ = written.and_then(|()| fs::remove_file(&probe));
+            let seconds = start.elapsed().as_secs();
+            if seconds % 3 == 2 && left.last().is_none_or(|(s, _)| *s != seconds) {
+                left.push((seconds, job::tests::running(&outside)));
+            }
+        }
+        (slowest, left)
+    });
+    move || {
+        let took = start.elapsed();
+        drop(stop);
+        let ([sleep, disk], left) = watcher.join().unwrap();
+        eprintln!("closing took {took:?}, slowest sleep {sleep:?}, disk {disk:?}, {left:?}");
     }
 }
 
